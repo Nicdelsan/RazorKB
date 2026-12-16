@@ -17,6 +17,8 @@ pub enum BlockKind {
     Figure,
     Table,
     Caption,
+    /// Bibliography entry; kept in the block list for provenance but never chunked or indexed.
+    Reference,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -214,7 +216,10 @@ impl Builder {
 }
 
 fn is_text_like(b: &Block) -> bool {
-    !matches!(b.kind, BlockKind::Heading(_) | BlockKind::Equation) && !b.content.trim().is_empty()
+    !matches!(
+        b.kind,
+        BlockKind::Heading(_) | BlockKind::Equation | BlockKind::Reference
+    ) && !b.content.trim().is_empty()
 }
 
 fn tail_chars(s: &str, n: usize) -> String {
@@ -274,6 +279,9 @@ fn section_units(blocks: &[Block], sec: &Section, cfg: &ChunkConfig) -> Vec<Unit
                     block_start: true,
                 });
             }
+            continue;
+        }
+        if b.kind == BlockKind::Reference {
             continue;
         }
         let t = b.content.trim();
@@ -509,6 +517,27 @@ mod tests {
         assert!(got.chunks[0].text.contains("Bubble radius over time"));
         assert!(got.chunks[0].text.contains("Fluid properties"));
         assert_eq!(got.chunks[0].blocks, vec![0, 2]);
+    }
+
+    #[test]
+    fn references_are_not_chunked_or_used_as_equation_context() {
+        let blocks = [
+            text(1, "Body text."),
+            eq(1, "a=b"),
+            blk(
+                BlockKind::Reference,
+                2,
+                "Smith, J. (2000). A paper. Journal.",
+            ),
+        ];
+        let got = chunk_blocks(&blocks, &ChunkConfig::default());
+        assert_eq!(got.chunks.len(), 1);
+        assert!(!got.chunks[0].text.contains("Smith"));
+        assert_eq!(got.chunks[0].blocks, vec![0, 1]);
+        assert_eq!(
+            got.equations[0].after, "",
+            "reference must not become context"
+        );
     }
 
     #[test]
