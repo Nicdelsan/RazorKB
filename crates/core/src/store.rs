@@ -146,6 +146,17 @@ fn remove_rows(tx: &Transaction, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Summary of one stored document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocInfo {
+    pub path: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub pages: u32,
+    pub chunks: u64,
+    pub equations: u64,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -401,6 +412,39 @@ impl Store {
                 })
             })
             .transpose()
+    }
+
+    /// All documents with their chunk and equation counts, ordered by path.
+    pub fn documents(&self) -> Result<Vec<DocInfo>> {
+        self.doc_query("", [])
+    }
+
+    pub fn document(&self, path: &str) -> Result<Option<DocInfo>> {
+        Ok(self
+            .doc_query("WHERE d.path = ?1", [path])?
+            .into_iter()
+            .next())
+    }
+
+    fn doc_query<P: rusqlite::Params>(&self, filter: &str, params: P) -> Result<Vec<DocInfo>> {
+        let sql = format!(
+            "SELECT d.path, d.kind, d.title, d.pages,
+                    (SELECT count(*) FROM chunks c WHERE c.doc_id = d.id),
+                    (SELECT count(*) FROM equations e WHERE e.doc_id = d.id)
+             FROM documents d {filter} ORDER BY d.path"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params, |r| {
+            Ok(DocInfo {
+                path: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                pages: r.get(3)?,
+                chunks: r.get::<_, i64>(4)? as u64,
+                equations: r.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -788,6 +832,24 @@ mod tests {
         assert_eq!(got.citation.section_path, vec!["Model"]);
         assert!(s.chunk(9999).unwrap().is_none());
         assert!(s.equation(9999).unwrap().is_none());
+    }
+
+    // ---- document listing ----
+
+    #[test]
+    fn documents_are_listed_with_counts_in_path_order() {
+        let s = store_with(&[
+            ("b.pdf", vec![txt(1, "one"), eq(1, "x")]),
+            ("a.pdf", vec![head("H"), txt(3, "two"), txt(3, "three")]),
+        ]);
+        let docs = s.documents().unwrap();
+        let paths: Vec<_> = docs.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.pdf", "b.pdf"]);
+        let b = s.document("b.pdf").unwrap().unwrap();
+        assert_eq!((b.chunks, b.equations, b.pages), (1, 1, 4));
+        assert_eq!(b.kind, "pdf");
+        assert_eq!(b.title.as_deref(), Some("Title of b.pdf"));
+        assert!(s.document("missing.pdf").unwrap().is_none());
     }
 
     // ---- persistence ----

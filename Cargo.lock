@@ -349,6 +349,14 @@ dependencies = [
 [[package]]
 name = "razorkb-mcp"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "razorkb",
+ "razorkb-core",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "rsqlite-vfs"
