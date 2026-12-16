@@ -36,10 +36,46 @@ DSpark draft acceptance: 0.25–0.96 depending on content (high on LaTeX, low on
    transcribed what is printed at 300 DPI.
 4. **"Chart to Table" is not a plot-meaning solution** and misbehaves on schematics. Milestone 2 needs
    a vision-language model (local or cloud) for interpretation. Not yet tested on real data plots.
-5. Not yet tested: layout detection (PP-DocLayoutV4 via PaddleX), full-page flow, Jev scoring on
-   Metal, the other four papers, throughput over a whole paper.
+5. Not yet tested: Jev scoring on Metal; accuracy against a labelled gold set (all checks so far
+   were by eye on a few regions).
+
+## Full pipeline run (SDK 1.0.6, CPU layout, 5 papers)
+Setup: `.tools/venv-sdk` (Python 3.12; `minicpm-ocr[all]==1.0.6`, `paddlepaddle==3.2.1`,
+`paddlex==3.8.0`, `pypdfium2`), `minicpmvocr parse --device cpu --backend llamacpp --json`.
+Layout model PP-DocLayoutV4 downloads once from the official Paddle URL.
+
+| Measure | Result |
+|---|---|
+| Pages / papers | 67 pages, 5 papers (10–17 pages each), 0 failed pages, 0 failed blocks |
+| Wall time | 483 s total = **7.2 s/page** (≈16–24 min for 10–15 papers of this size) |
+| Layout detection | ~0.7 s/page on CPU; **recognition is the bottleneck** |
+| Server slots | 1 slot: 64–66 s for the 10-page paper (1 or 2 workers, no difference); 4 slots: 103 s (**slower**) |
+| Determinism | byte-identical Markdown across runs and worker counts (good for caching) |
+| Blocks found | 135 display equations (+113 equation numbers), 22 tables, 31 charts, 172 figure titles, 158 references, 66+11 images |
+
+Automatic layout fixed the cropping problem: on Mikić p.3, Eq. (2) came out right (`R^{2}`) with no
+hand-picked crop, and each block has a label and bounding box (good for provenance).
+
+Problems seen:
+- **Reading-order/column merge** on Mikić p.3: a left-column line and a right-column line were
+  joined into one text block ("Consider a growth of a spherical bubble obtains liquid velocity…").
+- **77 image blocks have status `skipped_no_vlm`**: figures/schematics get no description at all.
+  The status name suggests the SDK has an optional VLM hook that is unconfigured (not yet read).
+- **`chart` blocks are unreliable on CFD plots.** Checked one by eye (paper 1, p.7: two panels of
+  pressure vs X/D, three curves each). Output table kept axis labels and the 500 kPa start, then
+  filled zeros: no recovery to ~170 kPa, curves conflated. Simple 2-column time series looked
+  plausible; a diagram came back as a one-cell natural-language description; a phase-diagram-like
+  figure was garbled. No physical meaning is produced in any case.
+
+## Implications for the plan
+- Ingestion (Milestone 1) can use this stack: speed is acceptable for the stated volume, output is
+  deterministic and structured. Keep 1 server slot, render ≥300 DPI, store per-block bbox.
+- Equation accuracy still needs a labelled gold set and a Jev (or two-resolution) check.
+- Figure meaning (Milestone 2) needs a separate vision-language step; do not rely on `Chart to Table`
+  for numbers. Treat its output as unverified.
 
 ## Next experiments
-- Run the SDK/layout pipeline on all five papers; measure s/page and equation accuracy against a gold set.
-- Does a low Jev score predict the 150-DPI-style errors? (gate for cloud escalation)
-- Real data plots (contours, residuals, log axes) with `Chart to Table:` vs a general VLM.
+- Gold set from these 5 papers: ~50 equations, ~20 figures with meaning, ~20 "where did I read X" queries.
+- Does a low Jev score predict 150-DPI-style equation errors? (gate for cloud escalation)
+- VLM candidates for figure meaning on the 31 chart + 66 image blocks (local vs cloud).
+- Fix/measure column-merge errors on two-column papers.
