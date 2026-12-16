@@ -92,15 +92,86 @@ rests on my classification of 7 differences, not an automated test.
 Queries: 21 drafted, all kept unchanged by the reviewer. They are paraphrased but written by me,
 so phrasing may differ from how you search. Retrieval scoring waits for the search pipeline.
 
+## Correctness rule used from here on
+Early string-based labels were biased: the gold started from the SDK's OCR, so any other formatting
+(`\text` vs `\mathrm`, `\left(` vs `(`, `\le` vs `\leq`, redundant braces) counted as an error, and a
+normalizer ordering bug (font unwrapping before spacing removal) produced false errors. Fixed in
+`score_equations.py`; 10 labels changed. A reading is now **correct if it is semantically equal to the
+gold after normalization OR renders pixel-identically to it** (`load_equivalence`). Kept as errors:
+`\boldsymbol`, `\dot`, accents, sub/superscript placement, Greek vs Latin letters.
+
+## Two-resolution test (50 gold equations, direct `Formula Recognition:` on bounding-box crops)
+| Reading | Correct | Time |
+|---|---|---|
+| SDK output (its own crop of a ~1,000–1,200 px wide page) | 46/50 = 92% | — |
+| 150 DPI | 44/50 = 88% | 0.35 s/eq |
+| 200 DPI | 45/50 = 90% | 0.35 s/eq |
+| **300 DPI** | **48/50 = 96%** | 0.38 s/eq |
+| 400 DPI | 46/50 = 92% | 0.43 s/eq |
+
+Differences between resolutions are 2–4 equations at n=50, so treat as indicative. Findings:
+- Re-reading each equation at 300 DPI beat the SDK's own reading (96% vs 92%) and fixed 3 of its 4
+  meaning errors (stray superscript, missing bold vector marker, missing over-dot).
+- **Disagreement between resolutions does not catch the remaining errors**: both errors left at
+  300 DPI (a misplaced subscript, Greek nu read as Latin v) are made consistently at every resolution.
+  Majority vote over 4 resolutions: no gain (48/50). Disagreement against the SDK reading flags 8/50
+  and catches 3/4 of its errors, but only because the direct re-read is better, so re-reading is the
+  fix, not flagging.
+
+## Jev test (MiniCPM-OCR Jev, 256 candidate readings)
+Setup, following `docs/SKILL_jev_en.md` (Docker needs Linux + NVIDIA, so not usable here; the SDK
+route is): llama.cpp b13385 macOS arm64 (SHA-256 verified) serving `MiniCPM-OCR-Jev-F16.gguf` +
+`mmproj-model-f16.gguf` (hashes verified) on Metal, port 18511; the SDK **score service** in a venv with
+`Pillow==12.3.0` on 127.0.0.1:18501 (its default bind is 0.0.0.0, overridden with `HOST`); candidates
+rendered on the host with the SDK's renderer (Playwright 1.62.0 Chromium + bundled KaTeX 0.16.47).
+Install test: the 3 bundled cases score within 0.005 of reference (pass limit 0.02); a local render of
+the formula example scored 0.96662 vs 0.96648 with the reference render. The b11901 build used for
+OCR does not serve Jev; b13385 does (`decision model type: openbmb-minicpm-ocr-jev`).
+
+Candidates: 133 real readings (118 correct / 15 wrong, distinct strings, from the SDK and the 4
+resolutions) + 123 synthetic corruptions of the gold (dropped `\dot`, `\boldsymbol`, accent, exponent;
+swapped subscript; flipped sign; changed digit).
+
+| Measure | Result |
+|---|---|
+| AUROC, synthetic corruptions vs correct readings | **0.959** |
+| ... by type | digit 1.00, sign 1.00, subscript 0.996, exponent 0.975, accent 0.97, dot 0.82, **bold vector 0.61** |
+| AUROC, real wrong vs real correct readings | **0.625** |
+| Correct readings: median score / 10th percentile | 0.947 / 0.75 |
+
+Used as a gate (flag for review when score < t):
+| Primary reading | t | Equations flagged | Errors caught | Correct readings flagged |
+|---|---|---|---|---|
+| SDK (4 errors) | 0.80 | 18% | 1/4 | 8 |
+| SDK | 0.90 | 34% | 3/4 | 14 |
+| 300-DPI re-read (2 errors) | 0.80 | 16% | 1/2 | 7 |
+| 300-DPI re-read | 0.90 | 26% | 1/2 | 12 |
+
+Findings:
+- Jev reliably flags gross corruptions (wrong digit, sign, subscript, missing exponent) but is weak on
+  the **subtle notation errors that dominate real OCR errors here**: missing bold-vector marker
+  (score 0.978) and Greek nu read as Latin v (0.985) look almost identical to the correct render.
+- It does catch an error resolution checks cannot: the consistently misplaced subscript scored 0.748.
+- At thresholds that catch most errors it asks a human to review a quarter to a third of all equations
+  (long equations score lower even when correct). Not a cost-effective automatic gate on its own;
+  more useful as a ranking signal for where to look first.
+- Caveats: only 4 real SDK errors (2 at 300 DPI); synthetic corruptions are my construction and
+  easier than real errors; Jev was trained on general documents; one reviewer; F16 weights.
+
 ## Implications for the plan
 - Ingestion (Milestone 1) can use this stack: speed is acceptable for the stated volume, output is
   deterministic and structured. Keep 1 server slot, render ≥300 DPI, store per-block bbox.
-- Equation accuracy still needs a labelled gold set and a Jev (or two-resolution) check.
+- Equation accuracy: re-read every equation block individually at ≥300 DPI instead of accepting the
+  SDK's page-level reading (96% vs 92%, ~0.4 s/equation). Multi-resolution disagreement adds nothing
+  after that. Jev is a review-prioritisation signal, not a pass/fail gate; targeted notation checks
+  (bold vector, over-dots, Greek vs Latin) are what is still missing.
 - Figure meaning (Milestone 2) needs a separate vision-language step; do not rely on `Chart to Table`
   for numbers. Treat its output as unverified.
 
 ## Next experiments
-- Gold set from these 5 papers: ~50 equations, ~20 figures with meaning, ~20 "where did I read X" queries.
-- Does a low Jev score predict 150-DPI-style equation errors? (gate for cloud escalation)
-- VLM candidates for figure meaning on the 31 chart + 66 image blocks (local vs cloud).
+- Done: gold set (50 equations, 21 queries), two-resolution test, Jev test.
+- Targeted notation checks for what neither Jev nor resolution catches: bold vectors, over-dots, accents,
+  Greek vs Latin look-alikes (e.g. a second model, or a vision-language model asked only about those).
+- Figures: gold set with meaning for the 31 chart + 66 image blocks; VLM candidates (local vs cloud).
+- Retrieval scoring for the 21 queries once the search pipeline exists.
 - Fix/measure column-merge errors on two-column papers.

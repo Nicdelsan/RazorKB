@@ -27,6 +27,62 @@ def normalize(s: str) -> str:
     return s.rstrip(".,;")
 
 
+FONT = re.compile(r"\\(?:mathrm|text|textrm|mathit|operatorname|mathup)\s*\{([^{}]*)\}")
+SIZING = re.compile(r"\\(?:left|right|bigl|bigr|Bigl|Bigr|biggl|biggr|Biggl|Biggr|big|Big|bigg|Bigg|bigm|Bigm)\b\.?")
+SCRIPT1 = re.compile(r"([_^])\{(\\[A-Za-z]+|[A-Za-z0-9])\}")
+
+
+def semantic_normalize(s: str) -> str:
+    """Strict normalization plus presentation-only differences removed.
+
+    Dropped (never change what a symbol means): font wrappers (\\mathrm \\text \\mathit ...),
+    delimiter sizing (\\left \\right \\big...), braces around a single sub/superscript token,
+    \\dfrac/\\tfrac vs \\frac, \\ldots/\\cdots vs \\dots, \\mathbf/\\bm vs \\boldsymbol.
+    Kept (change meaning): \\boldsymbol, \\dot, \\tilde, sub/superscript placement and content, all symbols.
+    """
+    s = re.sub(r"\\tag\{[^}]*\}", "", s)
+    # Macro-level rewrites run while whitespace still delimits tokens ("\le p" -> "\leq p"),
+    # and before font wrappers are unwrapped (which would glue "\quad\text{or}" into "\quador").
+    s = re.sub(r"\\(?:quad|qquad)(?![A-Za-z])|\\[,;:! ]", " ", s)
+    s = re.sub(r"\\(le|ge|ne|leqslant|geqslant)(?![A-Za-z])", lambda m: {"le": "\\leq", "ge": "\\geq", "ne": "\\neq", "leqslant": "\\leq", "geqslant": "\\geq"}[m.group(1)], s)
+    for _ in range(3):  # nested wrappers
+        s = FONT.sub(r"\1", s)
+    s = SIZING.sub("", s)
+    s = SPACING.sub("", s)
+    s = re.sub(r"\\[dt]frac", r"\\frac", s)
+    s = re.sub(r"\\(?:ldots|cdots)", r"\\dots", s)
+    s = re.sub(r"\\(?:mathbf|bm)\b", r"\\boldsymbol", s)
+    for _ in range(2):
+        s = SCRIPT1.sub(r"\1\2", s)
+    return s.rstrip(".,;")
+
+
+def load_equivalence(root=None):
+    """Return same(eq_id, a, b): two readings of one equation are equivalent when they are equal after
+    semantic normalization OR render pixel-identically (objective, independent of LaTeX style).
+    Render identity needs bench/gold/jev_scores.json and the renders from jev_eval.py run; without
+    them only the normalization rule applies."""
+    import hashlib
+
+    root = Path(root) if root else Path(__file__).resolve().parents[2]
+    hashes = {}
+    scores = root / "bench/gold/jev_scores.json"
+    if scores.exists():
+        h = {}
+        for p in (root / "bench/gold/jev_render").glob("*/render/label_images/*.png"):
+            h[p.stem.split("_", 1)[1]] = hashlib.sha256(p.read_bytes()).hexdigest()
+        for c in json.loads(scores.read_text()):
+            hashes[(c["eq"], c["text"])] = h.get(c["cid"])
+
+    def same(eq, a, b):
+        if semantic_normalize(a) == semantic_normalize(b):
+            return True
+        ha, hb = hashes.get((eq, a)), hashes.get((eq, b))
+        return ha is not None and ha == hb
+
+    return same
+
+
 def edit_distance(a: str, b: str) -> int:
     prev = list(range(len(b) + 1))
     for i, ca in enumerate(a, 1):
@@ -67,6 +123,8 @@ def main():
     print(f"equations scored: {n}")
     print(f"exact match:      {ex}/{n} = {ex / n:.1%}")
     print(f"normalized match: {nm}/{n} = {nm / n:.1%}   (ignores spacing macros and trailing punctuation)")
+    sem = sum(semantic_normalize(e["gold_latex"]) == semantic_normalize(preds[e["id"]]) for e in eqs)
+    print(f"semantic match:   {sem}/{n} = {sem / n:.1%}   (also ignores fonts, delimiter sizing, brace style)")
     print(f"mean CER:         {sum(r['cer'] for r in rows) / n:.4f}")
     print("\nnot normalized-equal, by length (differences still need a human style-vs-meaning call):")
     for k in ("short (<100)", "medium (100-250)", "long (>250)"):
