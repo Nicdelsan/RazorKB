@@ -67,6 +67,31 @@ Problems seen:
   plausible; a diagram came back as a one-cell natural-language description; a phase-diagram-like
   figure was garbled. No physical meaning is produced in any case.
 
+## Gold-set baseline: equations (50, human-reviewed, full pipeline at 300 DPI)
+Sampled evenly short→long over the 5 papers; reviewed against page crops. Scored with
+`bench/scripts/score_equations.py`.
+
+| Measure | Result |
+|---|---|
+| Exact match | **42/50 = 84%** |
+| Match ignoring spacing macros and trailing punctuation | 43/50 = 86% |
+| Mean character error rate | 0.018 |
+| Differences that change meaning (manual classification) | **4/50 = 8%** (95% Wilson CI ≈ 3–19%) |
+| Style-only differences (upright vs italic, `\text{}` spacing) | 3/50 = 6% |
+
+The 4 meaning errors are all small notation details, not garbled math: a stray superscript marker,
+a missing bold-vector marker (vector read as scalar), a missing over-dot (rate read as quantity),
+and a subscript attached to the wrong group. They are easy for a human to miss and matter in CFD.
+By length (not-normalized-equal): short 3/26, medium 1/16, long 3/8 — long equations are worse but
+the sample is small. No "bad crop" cases: automatic layout cropping was clean on all 50.
+
+Caveats: 50 equations from 5 papers in one subfield; one reviewer; gold started from the OCR draft,
+so anchoring may hide some errors (review was by comparing to the crop). The 8% meaning-error figure
+rests on my classification of 7 differences, not an automated test.
+
+Queries: 21 drafted, all kept unchanged by the reviewer. They are paraphrased but written by me,
+so phrasing may differ from how you search. Retrieval scoring waits for the search pipeline.
+
 ## Implications for the plan
 - Ingestion (Milestone 1) can use this stack: speed is acceptable for the stated volume, output is
   deterministic and structured. Keep 1 server slot, render ≥300 DPI, store per-block bbox.
