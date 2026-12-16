@@ -1,0 +1,283 @@
+//! Presentation helpers for the `razorkb` CLI: reference parsing and result formatting.
+
+use razorkb_core::store::{Citation, Entry, Hit, HitKind};
+
+/// A stable handle for a stored item, as printed in search results: `c12` (chunk) or `e5` (equation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ref {
+    Chunk(i64),
+    Equation(i64),
+}
+
+/// Parse `c12`, `e5`, `chunk:12` or `eq:5` (case-insensitive).
+pub fn parse_ref(s: &str) -> Result<Ref, String> {
+    let t = s.trim().to_lowercase();
+    let (is_chunk, digits) = if let Some(r) = t.strip_prefix("chunk:") {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix("eq:") {
+        (false, r)
+    } else if let Some(r) = t.strip_prefix('c') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('e') {
+        (false, r)
+    } else {
+        (false, "")
+    };
+    let id = (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+        .then(|| digits.parse::<i64>().ok())
+        .flatten();
+    match id {
+        Some(id) if is_chunk => Ok(Ref::Chunk(id)),
+        Some(id) => Ok(Ref::Equation(id)),
+        None => Err(format!(
+            "not a valid reference {s:?}; expected something like c12 (chunk) or e5 (equation)"
+        )),
+    }
+}
+
+/// One-line version of `text`: whitespace collapsed, cut at `max_chars` characters with an ellipsis.
+pub fn snippet(text: &str, max_chars: usize) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > max_chars {
+        let cut: String = one.chars().take(max_chars).collect();
+        format!("{cut}…")
+    } else {
+        one
+    }
+}
+
+/// `Title (path) · p.3 · Method > Setup`; pages shown as `pp.3–4` for a span; title falls back to path.
+pub fn citation_line(c: &Citation) -> String {
+    let head = match &c.doc_title {
+        Some(t) => format!("{t} ({})", c.doc_path),
+        None => c.doc_path.clone(),
+    };
+    let pages = if c.page_start == c.page_end {
+        format!("p.{}", c.page_start)
+    } else {
+        format!("pp.{}–{}", c.page_start, c.page_end)
+    };
+    let mut parts = vec![head, pages];
+    if !c.section_path.is_empty() {
+        parts.push(c.section_path.join(" > "));
+    }
+    parts.join(" · ")
+}
+
+pub fn hit_to_json(h: &Hit) -> serde_json::Value {
+    let e = &h.entry;
+    serde_json::json!({
+        "ref": ref_of(e),
+        "kind": match e.kind { HitKind::Chunk => "chunk", HitKind::Equation => "equation" },
+        "score": h.score,
+        "doc_path": e.citation.doc_path,
+        "doc_title": e.citation.doc_title,
+        "page_start": e.citation.page_start,
+        "page_end": e.citation.page_end,
+        "section_path": e.citation.section_path,
+        "text": e.text,
+        "before": e.before,
+        "after": e.after,
+    })
+}
+
+/// Numbered human-readable result list.
+pub fn render_hits(hits: &[Hit]) -> String {
+    if hits.is_empty() {
+        return "no results\n".to_string();
+    }
+    let mut out = String::new();
+    for (i, h) in hits.iter().enumerate() {
+        let e = &h.entry;
+        out.push_str(&format!(
+            "{}. [{}] {:.3}  {}\n",
+            i + 1,
+            ref_of(e),
+            h.score,
+            citation_line(&e.citation)
+        ));
+        match e.kind {
+            HitKind::Chunk => out.push_str(&format!("   {}\n", snippet(&e.text, 240))),
+            HitKind::Equation => {
+                out.push_str(&format!("   {}\n", snippet(&e.text, 200)));
+                if !e.before.trim().is_empty() {
+                    out.push_str(&format!("   ← {}\n", snippet(&e.before, 120)));
+                }
+                if !e.after.trim().is_empty() {
+                    out.push_str(&format!("   → {}\n", snippet(&e.after, 120)));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Full text of one entry with its citation (used by `show`).
+pub fn render_entry(e: &Entry) -> String {
+    let mut out = format!(
+        "[{}]  {}\n\n{}\n",
+        ref_of(e),
+        citation_line(&e.citation),
+        e.text
+    );
+    if e.kind == HitKind::Equation {
+        if !e.before.trim().is_empty() {
+            out.push_str(&format!("\nbefore: {}\n", e.before));
+        }
+        if !e.after.trim().is_empty() {
+            out.push_str(&format!("after:  {}\n", e.after));
+        }
+    }
+    out
+}
+
+pub fn ref_of(e: &Entry) -> String {
+    match e.kind {
+        HitKind::Chunk => format!("c{}", e.id),
+        HitKind::Equation => format!("e{}", e.id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cit(title: Option<&str>, p0: u32, p1: u32, sec: &[&str]) -> Citation {
+        Citation {
+            doc_path: "papers/a.pdf".into(),
+            doc_title: title.map(String::from),
+            page_start: p0,
+            page_end: p1,
+            section_path: sec.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+    fn chunk_hit() -> Hit {
+        Hit {
+            entry: Entry {
+                kind: HitKind::Chunk,
+                id: 12,
+                citation: cit(Some("A Study"), 3, 3, &["Method", "Setup"]),
+                text: "Bubbles grow\nby heat   diffusion.".into(),
+                before: String::new(),
+                after: String::new(),
+            },
+            score: 1.5,
+        }
+    }
+    fn eq_hit() -> Hit {
+        Hit {
+            entry: Entry {
+                kind: HitKind::Equation,
+                id: 5,
+                citation: cit(Some("A Study"), 2, 2, &["Model"]),
+                text: r"u = \frac{dR}{dt}".into(),
+                before: "The velocity is".into(),
+                after: "where u is velocity.".into(),
+            },
+            score: 0.9,
+        }
+    }
+
+    #[test]
+    fn parse_ref_accepts_the_printed_forms() {
+        assert_eq!(parse_ref("c12"), Ok(Ref::Chunk(12)));
+        assert_eq!(parse_ref("e5"), Ok(Ref::Equation(5)));
+        assert_eq!(parse_ref("E5"), Ok(Ref::Equation(5)));
+        assert_eq!(parse_ref("chunk:12"), Ok(Ref::Chunk(12)));
+        assert_eq!(parse_ref("eq:5"), Ok(Ref::Equation(5)));
+        assert_eq!(parse_ref(" c7 "), Ok(Ref::Chunk(7)));
+    }
+
+    #[test]
+    fn parse_ref_rejects_nonsense_with_a_helpful_message() {
+        for bad in ["", "12", "c", "cx", "e-1", "x5", "c1.5"] {
+            let err = parse_ref(bad).unwrap_err();
+            assert!(err.contains("c12") || err.contains("e5"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn snippet_collapses_whitespace_and_truncates_on_char_boundaries() {
+        assert_eq!(snippet("a\n\n  b \t c", 50), "a b c");
+        assert_eq!(snippet("short", 50), "short");
+        assert_eq!(snippet("abcdefghij", 5), "abcde…");
+        assert_eq!(snippet("αβγδεζηθ", 3), "αβγ…");
+        assert_eq!(snippet("", 5), "");
+    }
+
+    #[test]
+    fn citation_line_variants() {
+        assert_eq!(
+            citation_line(&cit(Some("A Study"), 3, 3, &["Method", "Setup"])),
+            "A Study (papers/a.pdf) · p.3 · Method > Setup"
+        );
+        assert_eq!(
+            citation_line(&cit(Some("A Study"), 3, 4, &[])),
+            "A Study (papers/a.pdf) · pp.3–4"
+        );
+        assert_eq!(citation_line(&cit(None, 1, 1, &[])), "papers/a.pdf · p.1");
+    }
+
+    #[test]
+    fn json_has_everything_an_agent_needs() {
+        let v = hit_to_json(&eq_hit());
+        assert_eq!(v["ref"], "e5");
+        assert_eq!(v["kind"], "equation");
+        assert_eq!(v["score"], 0.9);
+        assert_eq!(v["doc_path"], "papers/a.pdf");
+        assert_eq!(v["doc_title"], "A Study");
+        assert_eq!(v["page_start"], 2);
+        assert_eq!(v["section_path"], serde_json::json!(["Model"]));
+        assert_eq!(v["text"], r"u = \frac{dR}{dt}");
+        assert_eq!(v["before"], "The velocity is");
+        let c = hit_to_json(&chunk_hit());
+        assert_eq!(c["ref"], "c12");
+        assert_eq!(c["kind"], "chunk");
+        assert!(c["doc_title"].is_string());
+        let mut h = chunk_hit();
+        h.entry.citation.doc_title = None;
+        assert!(hit_to_json(&h)["doc_title"].is_null());
+    }
+
+    #[test]
+    fn render_hits_is_numbered_cited_and_single_line_per_snippet() {
+        let out = render_hits(&[chunk_hit(), eq_hit()]);
+        assert!(out.contains("1. [c12]"), "{out}");
+        assert!(out.contains("2. [e5]"), "{out}");
+        assert!(
+            out.contains("A Study (papers/a.pdf) · p.3 · Method > Setup"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Bubbles grow by heat diffusion."),
+            "newlines collapsed: {out}"
+        );
+        assert!(
+            out.contains(r"u = \frac{dR}{dt}"),
+            "equation latex shown: {out}"
+        );
+        assert!(
+            out.contains("The velocity is"),
+            "equation context shown: {out}"
+        );
+        assert_eq!(render_hits(&[]), "no results\n");
+    }
+
+    #[test]
+    fn render_entry_shows_full_text_and_citation() {
+        let out = render_entry(&chunk_hit().entry);
+        assert!(out.contains("c12"));
+        assert!(out.contains("A Study (papers/a.pdf) · p.3 · Method > Setup"));
+        assert!(
+            out.contains("Bubbles grow\nby heat   diffusion."),
+            "full text untouched: {out}"
+        );
+        let e = render_entry(&eq_hit().entry);
+        assert!(
+            e.contains(r"u = \frac{dR}{dt}")
+                && e.contains("The velocity is")
+                && e.contains("where u is velocity.")
+        );
+    }
+}

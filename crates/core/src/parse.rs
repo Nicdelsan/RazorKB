@@ -5,7 +5,8 @@
 //! - `from_markdown`: personal notes (`.md` / `.txt`).
 //!
 //! Layout labels are mapped as follows: running headers/footers/page numbers/equation numbers are
-//! dropped; `doc_title` and `paragraph_title` become headings (level from numbering like "2.1");
+//! dropped; `doc_title` sets the document title and stays as text; `paragraph_title` becomes a
+//! heading (level from numbering like "2.1");
 //! `display_formula` becomes an equation; tables become plain text with cell separators; images and
 //! charts become empty `Figure` blocks (kept for provenance, their content is not trusted as text);
 //! bibliography entries become `Reference`; anything else with content is treated as text.
@@ -188,8 +189,10 @@ pub fn from_sdk_json(json: &str) -> Result<ParsedDoc, ParseError> {
             let bbox = b.bbox.and_then(|v| <[f32; 4]>::try_from(v).ok());
             let made = match label.as_str() {
                 "doc_title" => {
+                    // The title is the document's name (shown in every citation), not a section:
+                    // keep it as searchable text so it does not prefix every section path.
                     title.get_or_insert_with(|| content.clone());
-                    block(BlockKind::Heading(1), page_no, content, None, bbox)
+                    block(BlockKind::Text, page_no, content, None, bbox)
                 }
                 "paragraph_title" => block(
                     BlockKind::Heading(heading_level(&content)),
@@ -406,7 +409,7 @@ mod tests {
         assert_eq!(
             kinds(&d),
             vec![
-                BlockKind::Heading(1),
+                BlockKind::Text,
                 BlockKind::Text,
                 BlockKind::Heading(3),
                 BlockKind::Text,
