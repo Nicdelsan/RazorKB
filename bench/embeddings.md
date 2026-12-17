@@ -47,8 +47,43 @@ Quality rises with size: dense MRR 0.67 -> 0.70 -> 0.75, and only the 8B hybrid 
 (vs ~12 s for nomic), ~12% on top of OCR time; ~8 GB of memory while embedding. The gains are still within
 noise at n=21 and the fusion weight was explored on the same queries.
 
+## 50-query evaluation: embeddings, rerankers and blends (`bench/scripts/retrieval_eval.py`)
+Queries: the original 21 + 29 new (11 exact-name, 14 paraphrase, 4 concept; written to include hard
+paraphrases, unreviewed by the user). Rerankers read the top 30 candidates per query.
+EmbeddingGemma-2 (ggml-org, Apache-2.0, 310 MB) and the two rerankers were added; Arctic-embed-l-v2 could not be
+run (the only GGUF is a community conversion with architecture `xlmr`, unsupported by llama.cpp b13385).
+
+| Method | R@1 | R@3 | R@5 | R@10 | MRR | Cost |
+|---|---|---|---|---|---|---|
+| BM25 | 0.68 | 0.82 | 0.86 | 0.92 | 0.77 | ~3 ms |
+| dense: nomic / gemma-2 / qwen3-0.6b / bge-m3 / qwen3-8b | 0.52 / 0.48 / 0.58 / 0.52 / 0.64 | | | | 0.62 / 0.63 / 0.66 / 0.62 / 0.74 | |
+| hybrid (BM25 x3): nomic / gemma-2 / qwen3-0.6b / bge-m3 / qwen3-8b | 0.72 / 0.70 / 0.64 / 0.66 / 0.74 | | | | 0.80 / 0.79 / 0.74 / 0.77 / 0.82 | embed 2-55 s per 225 chunks |
+| BM25 > bge-reranker-v2-m3 | 0.76 | 0.90 | 0.92 | 0.96 | 0.83 | 0.8 s/query |
+| BM25 > Qwen3-Reranker-0.6B | 0.74 | 0.92 | 0.96 | 0.96 | 0.83 | 1.0 s/query |
+| hybrid (small embedding) > bge-reranker | 0.78 | 0.92 | 0.92 | 0.98 | 0.84 | + embeddings |
+| hybrid (small embedding) > Qwen3-Reranker | 0.76 | 0.94 | 0.98 | 0.98 | 0.85 | + embeddings |
+
+By query type, R@1 (BM25 -> hybrid+Qwen3-reranker): paraphrase 0.36 -> 0.86, concept 0.75 -> 1.00, exact 0.91 -> 0.91,
+original (keyword-friendly) 0.76 -> 0.57. By measured word overlap with the evidence: low overlap 0.38 -> 0.75,
+high overlap 0.94 -> 0.76.
+
+Findings:
+1. **A small reranker gives a bigger gain than a bigger embedding model.** BM25 + reranker (no embeddings at all)
+   reaches MRR 0.83, above the best embedding-only hybrid (Qwen3-8B, 0.82).
+2. **Once a reranker is present the embedding model barely matters**: every embedding model (nomic, EmbeddingGemma-2,
+   Qwen3-0.6B, bge-m3, Qwen3-8B) gives the same reranked MRR (0.84 with bge, 0.83-0.85 with Qwen3). The 8B buys nothing there.
+3. **Rerankers rescue paraphrase and low-overlap queries but can override a correct keyword hit**
+   (keyword-friendly queries fall from R@1 0.76 to 0.57-0.71). Blending the reranker order with the first-stage
+   order restores those queries (0.57 -> 0.81) and gives the paraphrase gain back (0.79 -> 0.50): no net improvement
+   (MRR 0.79-0.83 vs 0.84-0.85 unblended). The trade-off is real, so keyword search stays the fast default and
+   reranked search is an explicit deeper mode.
+4. Dense-only is worse than BM25 for every model; EmbeddingGemma-2 was the best small hybrid partner on
+   paraphrases (R@1 0.57) and perfect on exact-name queries (1.00).
+5. Qwen3-Reranker-0.6B has the best top-5 (0.98) and paraphrase R@1 (0.86); bge-reranker is more conservative on
+   keyword-friendly queries (0.71 vs 0.57).
+
 ## Caveats
-21 queries, one corpus of 5 papers, queries written by the assistant and unedited by the reviewer (they reuse
+21+29 queries, one corpus of 5 papers (225 chunks), all queries written by the assistant and unreviewed by the user (they reuse
 the papers' technical vocabulary, which favours keyword search). Dense retrieval typically gains more on larger
 corpora and on true semantic questions; this set cannot show that. Fusion weights were explored on the same 21
 queries, so the hybrid numbers are optimistic.

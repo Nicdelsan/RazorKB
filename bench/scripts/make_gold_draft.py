@@ -96,13 +96,13 @@ def norm(s):
     return " ".join(s.split()).lower()
 
 
-def cmd_queries(_args):
+def cmd_queries(args):
     """Resolve bench/gold/queries.seed.json into queries.draft.json.
 
     Seed item: {id, query, paper (stem prefix), key (phrase from the evidence), page? (to disambiguate)}.
     The page and the evidence snippet are found by searching the parsed text, never typed by hand.
     """
-    seeds = json.loads((GOLD / "queries.seed.json").read_text())
+    seeds = json.loads((GOLD / args.seed).read_text())
     papers = load_papers()
     out, errors = [], []
     for s in seeds:
@@ -118,6 +118,8 @@ def cmd_queries(_args):
                 text = norm(b.get("content") or "")
                 if key in text and (not s.get("page") or s["page"] == page):
                     hits.append((page, b, text))
+        if len(hits) > 1 and len({h[0] for h in hits}) == 1:
+            hits = hits[:1]  # several blocks, same page: the page-level answer is unambiguous
         if len(hits) != 1:
             errors.append(f"{s['id']}: key {s['key']!r} matched {len(hits)} blocks "
                           f"on pages {[h[0] for h in hits]} (add a 'page' or a more specific key)")
@@ -126,13 +128,13 @@ def cmd_queries(_args):
         i = text.index(key)
         snippet = text[max(0, i - 150): i + len(key) + 250]
         out.append({"id": s["id"], "query": s["query"], "paper": stem, "page": page,
-                    "snippet": snippet, "block_order": b["order"]})
+                    "snippet": snippet, "block_order": b["order"], "type": s.get("type", "original")})
     if errors:
         raise SystemExit("\n".join(errors))
-    (GOLD / "queries.draft.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    (GOLD / args.out).write_text(json.dumps(out, indent=1, ensure_ascii=False))
     for q in out:
         print(f"{q['id']:4s} p{q['page']:<3d} {q['paper'][:28]}")
-    print(f"wrote {len(out)} queries -> {GOLD / 'queries.draft.json'}")
+    print(f"wrote {len(out)} queries -> {GOLD / args.out}")
 
 
 KATEX = "0.16.47"
@@ -248,7 +250,10 @@ def main():
     e = sub.add_parser("equations")
     e.add_argument("--total", type=int, default=50)
     e.set_defaults(fn=cmd_equations)
-    sub.add_parser("queries").set_defaults(fn=cmd_queries)
+    q = sub.add_parser("queries")
+    q.add_argument("--seed", default="queries.seed.json")
+    q.add_argument("--out", default="queries.draft.json")
+    q.set_defaults(fn=cmd_queries)
     sub.add_parser("review").set_defaults(fn=cmd_review)
     a = ap.parse_args()
     a.fn(a)
