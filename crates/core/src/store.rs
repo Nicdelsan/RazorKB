@@ -5,6 +5,8 @@
 //! Every hit carries a `Citation` (document, page span, section path).
 
 use crate::chunk::Chunked;
+use crate::chunk::split_sentences;
+use crate::figures::{Figure, FigureKind, figure_references};
 use crate::fusion;
 use crate::scan::{CacheEntry, Manifest, SourceKind};
 use crate::tokenize::{tokenize_latex, tokenize_text};
@@ -51,6 +53,7 @@ pub struct Citation {
 pub enum HitKind {
     Chunk,
     Equation,
+    Figure,
 }
 
 /// A stored chunk or equation with its citation.
@@ -75,9 +78,11 @@ pub struct Hit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
+    /// Chunks and equations (figures only with `Scope::Figures`).
     All,
     Chunks,
     Equations,
+    Figures,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +110,16 @@ CREATE INDEX IF NOT EXISTS equations_doc ON equations(doc_id);
 CREATE TABLE IF NOT EXISTS chunk_embeddings(
   chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
   model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(chunk_id, model));
+CREATE TABLE IF NOT EXISTS figures(
+  id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  idx INTEGER NOT NULL, number TEXT, label TEXT NOT NULL, caption TEXT NOT NULL, raw_caption TEXT NOT NULL,
+  page INTEGER NOT NULL, section_path TEXT NOT NULL, bbox TEXT, panels TEXT NOT NULL, kind TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS figures_doc ON figures(doc_id);
+CREATE TABLE IF NOT EXISTS figure_refs(
+  figure_id INTEGER NOT NULL REFERENCES figures(id) ON DELETE CASCADE,
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  panels TEXT NOT NULL, PRIMARY KEY(figure_id, chunk_id));
+CREATE VIRTUAL TABLE IF NOT EXISTS figure_fts USING fts5(caption, discussion, tokenize = "unicode61 tokenchars '_.'");
 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(body, tokenize = "unicode61 tokenchars '_.'");
 CREATE VIRTUAL TABLE IF NOT EXISTS equation_fts USING fts5(latex, context, tokenize = "unicode61 tokenchars '_.'");
 PRAGMA user_version = 1;
@@ -151,6 +166,10 @@ fn remove_rows(tx: &Transaction, path: &Path) -> Result<bool> {
         "DELETE FROM equation_fts WHERE rowid IN (SELECT id FROM equations WHERE doc_id = ?1)",
         [id],
     )?;
+    tx.execute(
+        "DELETE FROM figure_fts WHERE rowid IN (SELECT id FROM figures WHERE doc_id = ?1)",
+        [id],
+    )?;
     tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
     Ok(true)
 }
@@ -172,6 +191,30 @@ pub struct EmbedItem {
     pub text: String,
 }
 
+/// A chunk that discusses a figure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Citing {
+    pub chunk_id: i64,
+    /// Panel letters cited in that chunk ("a", "b"); empty when the figure is cited as a whole.
+    pub panels: Vec<String>,
+    /// The sentences of the chunk that mention the figure (the caption itself excluded).
+    pub excerpt: String,
+}
+
+/// A stored figure with the paragraphs that cite it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FigureRecord {
+    pub id: i64,
+    pub citation: Citation,
+    pub number: Option<String>,
+    pub label: String,
+    pub caption: String,
+    pub bbox: Option<[f32; 4]>,
+    pub panels: Vec<[f32; 4]>,
+    pub kind: FigureKind,
+    pub citing: Vec<Citing>,
+}
+
 /// Summary of one stored document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocInfo {
@@ -181,6 +224,110 @@ pub struct DocInfo {
     pub pages: u32,
     pub chunks: u64,
     pub equations: u64,
+}
+
+fn kind_name(k: FigureKind) -> &'static str {
+    match k {
+        FigureKind::Image => "image",
+        FigureKind::Chart => "chart",
+        FigureKind::Mixed => "mixed",
+    }
+}
+
+fn kind_from(s: &str) -> FigureKind {
+    match s {
+        "chart" => FigureKind::Chart,
+        "mixed" => FigureKind::Mixed,
+        _ => FigureKind::Image,
+    }
+}
+
+/// The sentences of `chunk_text` that cite figure `number`, with the figure's own caption left out
+/// (the caption is not the authors' discussion of it).
+fn discussion_sentences(chunk_text: &str, raw_caption: &str, number: &str) -> Vec<String> {
+    let text = if raw_caption.is_empty() {
+        chunk_text.to_string()
+    } else {
+        chunk_text.replace(raw_caption, " ")
+    };
+    split_sentences(&text)
+        .into_iter()
+        .filter(|s| figure_references(s).iter().any(|r| r.number == number))
+        .collect()
+}
+
+fn cited_panels(sentences: &[String], number: &str) -> Vec<String> {
+    let mut panels: Vec<String> = sentences
+        .iter()
+        .flat_map(|s| figure_references(s))
+        .filter(|r| r.number == number)
+        .filter_map(|r| r.panel)
+        .collect();
+    panels.sort();
+    panels.dedup();
+    panels
+}
+
+fn insert_figures(
+    tx: &Transaction,
+    doc_id: i64,
+    chunk_ids: &[i64],
+    chunked: &Chunked,
+    figures: &[Figure],
+) -> Result<()> {
+    for (idx, fig) in figures.iter().enumerate() {
+        let section: Vec<String> = fig
+            .caption_block
+            .and_then(|cb| chunked.chunks.iter().find(|c| c.blocks.contains(&cb)))
+            .map(|c| c.section_path.clone())
+            .unwrap_or_default();
+        tx.execute(
+            "INSERT INTO figures(doc_id, idx, number, label, caption, raw_caption, page, section_path, bbox, panels, kind)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                doc_id,
+                idx as i64,
+                fig.number,
+                fig.label,
+                fig.caption,
+                fig.raw_caption,
+                fig.page,
+                serde_json::to_string(&section)?,
+                fig.bbox.map(|b| serde_json::to_string(&b)).transpose()?,
+                serde_json::to_string(&fig.panels)?,
+                kind_name(fig.kind)
+            ],
+        )?;
+        let fig_id = tx.last_insert_rowid();
+        let mut discussion: Vec<String> = Vec::new();
+        if let Some(number) = &fig.number {
+            for (ci, chunk) in chunked.chunks.iter().enumerate() {
+                let sentences = discussion_sentences(&chunk.text, &fig.raw_caption, number);
+                if sentences.is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO figure_refs(figure_id, chunk_id, panels) VALUES (?1, ?2, ?3)",
+                    params![
+                        fig_id,
+                        chunk_ids[ci],
+                        serde_json::to_string(&cited_panels(&sentences, number))?
+                    ],
+                )?;
+                discussion.extend(sentences);
+            }
+        }
+        let discussion_text: String = discussion.join(" ").chars().take(6000).collect();
+        tx.execute(
+            "INSERT INTO figure_fts(rowid, caption, discussion) VALUES (?1, ?2, ?3)",
+            params![
+                fig_id,
+                tokenize_text(&format!("{} {}", fig.label, fig.caption)).join(" "),
+                tokenize_text(&discussion_text).join(" ")
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 pub struct Store {
@@ -223,6 +370,17 @@ impl Store {
 
     /// Replace (or insert) a document and all of its chunks and equations atomically.
     pub fn replace_document(&mut self, meta: &DocMeta, chunked: &Chunked) -> Result<i64> {
+        self.replace_document_with_figures(meta, chunked, &[])
+    }
+
+    /// Like `replace_document`, also storing `figures` (from `figures::extract_figures` on the same
+    /// blocks) and linking each to the chunks whose sentences cite it.
+    pub fn replace_document_with_figures(
+        &mut self,
+        meta: &DocMeta,
+        chunked: &Chunked,
+        figures: &[Figure],
+    ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         remove_rows(&tx, &meta.path)?;
         tx.execute(
@@ -287,6 +445,7 @@ impl Store {
                 ],
             )?;
         }
+        insert_figures(&tx, doc_id, &chunk_ids, chunked, figures)?;
         tx.commit()?;
         Ok(doc_id)
     }
@@ -313,6 +472,9 @@ impl Store {
         };
         if limit == 0 {
             return Ok(Vec::new());
+        }
+        if scope == Scope::Figures {
+            return self.search_figures(query, limit);
         }
         let chunk_rows = if scope != Scope::Equations {
             self.ranked(
@@ -656,6 +818,164 @@ impl Store {
         };
         let fused = fusion::rrf(&[&bm25_ids, &dense_ids], &[bm25_weight, 1.0], DEPTH);
         self.hits_from_scored(fused.into_iter().take(limit).collect())
+    }
+
+    fn load_figure(&self, id: i64) -> Result<Option<FigureRecord>> {
+        type Row = (
+            Option<String>,
+            String,
+            String,
+            String,
+            u32,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            Option<String>,
+        );
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT f.number, f.label, f.caption, f.raw_caption, f.page, f.section_path, f.bbox, f.panels,
+                        f.kind, d.path, d.title
+                 FROM figures f JOIN documents d ON d.id = f.doc_id WHERE f.id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            number,
+            label,
+            caption,
+            raw_caption,
+            page,
+            section,
+            bbox,
+            panels,
+            kind,
+            path,
+            title,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let mut citing = Vec::new();
+        let mut st = self.conn.prepare(
+            "SELECT r.chunk_id, r.panels, c.text FROM figure_refs r JOIN chunks c ON c.id = r.chunk_id
+             WHERE r.figure_id = ?1 ORDER BY r.chunk_id",
+        )?;
+        let rows = st.query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (chunk_id, panels_json, text) = row?;
+            let sentences = number
+                .as_deref()
+                .map(|n| discussion_sentences(&text, &raw_caption, n))
+                .unwrap_or_default();
+            citing.push(Citing {
+                chunk_id,
+                panels: serde_json::from_str(&panels_json)?,
+                excerpt: sentences.join(" "),
+            });
+        }
+        Ok(Some(FigureRecord {
+            id,
+            citation: Citation {
+                doc_path: path,
+                doc_title: title,
+                page_start: page,
+                page_end: page,
+                section_path: serde_json::from_str(&section)?,
+            },
+            number,
+            label,
+            caption,
+            bbox: bbox.map(|b| serde_json::from_str(&b)).transpose()?,
+            panels: serde_json::from_str(&panels)?,
+            kind: kind_from(&kind),
+            citing,
+        }))
+    }
+
+    pub fn figure(&self, id: i64) -> Result<Option<FigureRecord>> {
+        self.load_figure(id)
+    }
+
+    /// The figures of one document in reading order.
+    pub fn document_figures(&self, path: &str) -> Result<Vec<FigureRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT f.id FROM figures f JOIN documents d ON d.id = f.doc_id WHERE d.path = ?1 ORDER BY f.idx",
+        )?;
+        let ids = st
+            .query_map([path], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(f) = self.load_figure(id)? {
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Figures ranked by BM25 over their caption (weight 3) and the paragraphs that discuss them.
+    pub fn search_figures(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        let Some(expr) = match_expr(query) else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self.ranked(
+            "SELECT rowid, bm25(figure_fts, 3.0, 1.0) FROM figure_fts WHERE figure_fts MATCH ?1
+             ORDER BY bm25(figure_fts, 3.0, 1.0) LIMIT ?2",
+            &expr,
+            limit,
+        )?;
+        let mut hits = Vec::with_capacity(rows.len());
+        for (id, score) in rows {
+            if let Some(f) = self.load_figure(id)? {
+                let excerpts: Vec<String> = f
+                    .citing
+                    .iter()
+                    .filter(|c| !c.excerpt.is_empty())
+                    .take(3)
+                    .map(|c| c.excerpt.chars().take(300).collect())
+                    .collect();
+                hits.push(Hit {
+                    entry: Entry {
+                        kind: HitKind::Figure,
+                        id,
+                        citation: f.citation.clone(),
+                        text: f.caption.clone(),
+                        before: f.label.clone(),
+                        after: excerpts.join(" … "),
+                    },
+                    score,
+                });
+            }
+        }
+        Ok(hits)
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -1271,6 +1591,198 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    // ---- figures ----
+
+    use crate::figures::extract_figures;
+
+    fn image_block(page: u32, bbox: [f32; 4]) -> Block {
+        Block {
+            kind: BlockKind::Figure,
+            page,
+            content: String::new(),
+            latex: None,
+            bbox: Some(bbox),
+        }
+    }
+    fn caption_block(page: u32, s: &str) -> Block {
+        blk(BlockKind::Caption, page, s)
+    }
+
+    /// One document: a paragraph citing Fig. 2a, the figure with its caption, another paragraph citing Fig. 2b.
+    fn fig_store() -> (Store, i64) {
+        let blocks = vec![
+            head("Results"),
+            txt(2, "The pressure drops sharply at the inlet, see Fig. 2a."),
+            image_block(2, [10.0, 20.0, 110.0, 80.0]),
+            caption_block(2, "Fig. 2. Pressure along the wall: (a) near wall."),
+            txt(2, "Fig. 2b shows the centerline recovery."),
+        ];
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .replace_document_with_figures(
+                &meta("p.pdf", "h"),
+                &chunked(&blocks),
+                &extract_figures(&blocks),
+            )
+            .unwrap();
+        assert!(id > 0);
+        let fig_id = s.search_figures("pressure", 1).unwrap()[0].entry.id;
+        (s, fig_id)
+    }
+
+    #[test]
+    fn a_figure_is_stored_with_its_caption_geometry_section_and_citing_paragraphs() {
+        let (s, id) = fig_store();
+        let f = s.figure(id).unwrap().unwrap();
+        assert_eq!(
+            (f.number.as_deref(), f.label.as_str()),
+            (Some("2"), "Fig. 2")
+        );
+        assert_eq!(f.caption, "Pressure along the wall: (a) near wall.");
+        assert_eq!(
+            (f.citation.page_start, f.citation.doc_path.as_str()),
+            (2, "p.pdf")
+        );
+        assert_eq!(f.citation.section_path, vec!["Results"]);
+        assert_eq!(f.kind, FigureKind::Image);
+        assert_eq!(f.bbox, Some([10.0, 20.0, 110.0, 80.0]));
+        assert_eq!(
+            f.citing.len(),
+            1,
+            "one chunk holds both the discussion and the caption"
+        );
+        assert_eq!(f.citing[0].panels, vec!["a", "b"]);
+        assert!(
+            f.citing[0].excerpt.contains("pressure drops sharply")
+                && f.citing[0].excerpt.contains("centerline recovery")
+        );
+        assert!(
+            !f.citing[0].excerpt.contains("near wall"),
+            "the caption itself is not 'discussion': {:?}",
+            f.citing[0].excerpt
+        );
+    }
+
+    #[test]
+    fn figures_are_searchable_by_caption_words_and_by_the_discussion() {
+        let (s, id) = fig_store();
+        for q in ["near wall", "pressure drops sharply", "centerline recovery"] {
+            let hits = s.search_figures(q, 5).unwrap();
+            assert_eq!(hits.len(), 1, "query {q:?}");
+            assert_eq!(
+                (hits[0].entry.id, hits[0].entry.kind),
+                (id, HitKind::Figure)
+            );
+        }
+        assert!(s.search_figures("turbulence", 5).unwrap().is_empty());
+        let via_scope = s.search("near wall", 5, Scope::Figures).unwrap();
+        assert_eq!(via_scope[0].entry.id, id);
+        assert!(
+            s.search("near wall", 5, Scope::All)
+                .unwrap()
+                .iter()
+                .all(|h| h.entry.kind != HitKind::Figure),
+            "All stays chunks + equations"
+        );
+    }
+
+    #[test]
+    fn a_figure_hit_carries_its_label_caption_page_and_discussion() {
+        let (s, _) = fig_store();
+        let h = &s.search_figures("pressure", 3).unwrap()[0];
+        assert_eq!(h.entry.before, "Fig. 2");
+        assert_eq!(h.entry.text, "Pressure along the wall: (a) near wall.");
+        assert!(
+            h.entry.after.contains("pressure drops sharply"),
+            "{:?}",
+            h.entry.after
+        );
+        assert_eq!(h.entry.citation.page_start, 2);
+        assert!(h.score > 0.0);
+    }
+
+    #[test]
+    fn figures_are_replaced_and_removed_with_their_document() {
+        let (mut s, id) = fig_store();
+        let blocks = vec![txt(1, "nothing about figures")];
+        s.replace_document_with_figures(&meta("p.pdf", "h2"), &chunked(&blocks), &[])
+            .unwrap();
+        assert!(s.figure(id).unwrap().is_none());
+        assert!(s.search_figures("pressure", 5).unwrap().is_empty());
+        let (mut s2, _) = fig_store();
+        assert!(s2.remove_document(Path::new("p.pdf")).unwrap());
+        assert!(s2.search_figures("pressure", 5).unwrap().is_empty());
+        assert!(s2.document_figures("p.pdf").unwrap().is_empty());
+    }
+
+    #[test]
+    fn uncaptioned_figures_are_stored_without_citations() {
+        let blocks = vec![
+            txt(1, "See Fig. 9 for details."),
+            image_block(1, [0.0, 0.0, 5.0, 5.0]),
+        ];
+        let mut s = Store::open_in_memory().unwrap();
+        s.replace_document_with_figures(
+            &meta("q.pdf", "h"),
+            &chunked(&blocks),
+            &extract_figures(&blocks),
+        )
+        .unwrap();
+        let figs = s.document_figures("q.pdf").unwrap();
+        assert_eq!(figs.len(), 1);
+        assert_eq!(
+            (
+                figs[0].number.clone(),
+                figs[0].label.as_str(),
+                figs[0].caption.as_str()
+            ),
+            (None, "", "")
+        );
+        assert!(figs[0].citing.is_empty());
+    }
+
+    #[test]
+    fn document_figures_come_back_in_reading_order_with_separate_citations() {
+        let blocks = vec![
+            head("A"),
+            txt(1, "Setup is in Fig. 1."),
+            image_block(1, [0.0, 0.0, 9.0, 9.0]),
+            caption_block(1, "Fig. 1. The apparatus."),
+            head("B"),
+            txt(3, "Results are in Fig. 2 and Fig. 1 again."),
+            image_block(3, [0.0, 0.0, 9.0, 9.0]),
+            caption_block(3, "Fig. 2. The curves."),
+        ];
+        let mut s = Store::open_in_memory().unwrap();
+        s.replace_document_with_figures(
+            &meta("r.pdf", "h"),
+            &chunked(&blocks),
+            &extract_figures(&blocks),
+        )
+        .unwrap();
+        let figs = s.document_figures("r.pdf").unwrap();
+        assert_eq!(
+            figs.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
+            vec!["Fig. 1", "Fig. 2"]
+        );
+        assert_eq!(
+            figs[0].citing.len(),
+            2,
+            "Fig. 1 is discussed in section A and again in section B"
+        );
+        assert_eq!(figs[1].citing.len(), 1);
+        assert_eq!(figs[1].citation.section_path, vec!["B"]);
+        assert!(s.document_figures("missing.pdf").unwrap().is_empty());
+    }
+
+    #[test]
+    fn plain_replace_document_stores_no_figures() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.replace_document(&meta("p.pdf", "h"), &chunked(&[txt(1, "See Fig. 1.")]))
+            .unwrap();
+        assert!(s.document_figures("p.pdf").unwrap().is_empty());
     }
 
     // ---- persistence ----

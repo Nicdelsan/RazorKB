@@ -1,6 +1,7 @@
 //! Presentation helpers for the `razorkb` CLI: reference parsing and result formatting.
 
-use razorkb_core::store::{Citation, Entry, Hit, HitKind};
+use razorkb_core::figures::FigureKind;
+use razorkb_core::store::{Citation, Entry, FigureRecord, Hit, HitKind};
 
 /// Local model servers (OpenAI-compatible; see scripts/serve-embed.sh and scripts/serve-rerank.sh).
 /// Shared by `razorkb` and `razorkb-mcp`.
@@ -70,32 +71,28 @@ impl ModelArgs {
 pub enum Ref {
     Chunk(i64),
     Equation(i64),
+    Figure(i64),
 }
 
-/// Parse `c12`, `e5`, `chunk:12` or `eq:5` (case-insensitive).
+/// Parse `c12`, `e5`, `f3`, `chunk:12`, `eq:5` or `fig:3` (case-insensitive).
 pub fn parse_ref(s: &str) -> Result<Ref, String> {
     let t = s.trim().to_lowercase();
-    let (is_chunk, digits) = if let Some(r) = t.strip_prefix("chunk:") {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix("eq:") {
-        (false, r)
-    } else if let Some(r) = t.strip_prefix('c') {
-        (true, r)
-    } else if let Some(r) = t.strip_prefix('e') {
-        (false, r)
-    } else {
-        (false, "")
-    };
-    let id = (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
-        .then(|| digits.parse::<i64>().ok())
-        .flatten();
-    match id {
-        Some(id) if is_chunk => Ok(Ref::Chunk(id)),
-        Some(id) => Ok(Ref::Equation(id)),
-        None => Err(format!(
-            "not a valid reference {s:?}; expected something like c12 (chunk) or e5 (equation)"
-        )),
-    }
+    let parsed = ["chunk:", "eq:", "fig:", "figure:", "c", "e", "f"]
+        .iter()
+        .find_map(|p| t.strip_prefix(p).map(|rest| (*p, rest)))
+        .and_then(|(p, digits)| {
+            let id = (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                .then(|| digits.parse::<i64>().ok())
+                .flatten()?;
+            Some(match p {
+                "chunk:" | "c" => Ref::Chunk(id),
+                "eq:" | "e" => Ref::Equation(id),
+                _ => Ref::Figure(id),
+            })
+        });
+    parsed.ok_or_else(|| {
+        format!("not a valid reference {s:?}; expected something like c12 (chunk), e5 (equation) or f3 (figure)")
+    })
 }
 
 /// One-line version of `text`: whitespace collapsed, cut at `max_chars` characters with an ellipsis.
@@ -129,9 +126,9 @@ pub fn citation_line(c: &Citation) -> String {
 
 pub fn hit_to_json(h: &Hit) -> serde_json::Value {
     let e = &h.entry;
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "ref": ref_of(e),
-        "kind": match e.kind { HitKind::Chunk => "chunk", HitKind::Equation => "equation" },
+        "kind": match e.kind { HitKind::Chunk => "chunk", HitKind::Equation => "equation", HitKind::Figure => "figure" },
         "score": h.score,
         "doc_path": e.citation.doc_path,
         "doc_title": e.citation.doc_title,
@@ -141,7 +138,87 @@ pub fn hit_to_json(h: &Hit) -> serde_json::Value {
         "text": e.text,
         "before": e.before,
         "after": e.after,
+    });
+    if e.kind == HitKind::Figure {
+        v["label"] = serde_json::json!(e.before); // a figure's `before` is its label ("Fig. 2")
+    }
+    v
+}
+
+/// A figure with its citing paragraphs, for `show` and the MCP `get` tool.
+pub fn figure_to_json(f: &FigureRecord) -> serde_json::Value {
+    serde_json::json!({
+        "ref": format!("f{}", f.id),
+        "kind": "figure",
+        "label": f.label,
+        "number": f.number,
+        "caption": f.caption,
+        "figure_kind": figure_kind_name(f.kind),
+        "doc_path": f.citation.doc_path,
+        "doc_title": f.citation.doc_title,
+        "page": f.citation.page_start,
+        "section_path": f.citation.section_path,
+        "bbox": f.bbox,
+        "panels": f.panels.len(),
+        "citing": f.citing.iter().map(|c| serde_json::json!({
+            "ref": format!("c{}", c.chunk_id),
+            "panels": c.panels,
+            "excerpt": c.excerpt,
+        })).collect::<Vec<_>>(),
     })
+}
+
+pub fn figure_kind_name(k: FigureKind) -> &'static str {
+    match k {
+        FigureKind::Image => "image",
+        FigureKind::Chart => "chart",
+        FigureKind::Mixed => "mixed",
+    }
+}
+
+/// Full text of a figure: caption, geometry, and the passages that discuss it.
+pub fn render_figure(f: &FigureRecord) -> String {
+    let label = if f.label.is_empty() {
+        "(uncaptioned figure)"
+    } else {
+        f.label.as_str()
+    };
+    let mut out = format!(
+        "[f{}]  {}\n{label} ({}, {} panel{}{})\n",
+        f.id,
+        citation_line(&f.citation),
+        figure_kind_name(f.kind),
+        f.panels.len(),
+        if f.panels.len() == 1 { "" } else { "s" },
+        f.bbox
+            .map(|b| format!(", box [{:.0}, {:.0}, {:.0}, {:.0}]", b[0], b[1], b[2], b[3]))
+            .unwrap_or_default(),
+    );
+    if !f.caption.is_empty() {
+        out.push_str(&format!("\n{}\n", f.caption));
+    }
+    if f.citing.is_empty() {
+        out.push_str("\nNo passage cites this figure.\n");
+    } else {
+        out.push_str(&format!(
+            "\nDiscussed in {} passage{}:\n",
+            f.citing.len(),
+            if f.citing.len() == 1 { "" } else { "s" }
+        ));
+        for c in &f.citing {
+            let panels = if c.panels.is_empty() {
+                String::new()
+            } else {
+                format!(" (panels {})", c.panels.join(", "))
+            };
+            out.push_str(&format!(
+                "  [c{}]{panels} {}\n",
+                c.chunk_id,
+                snippet(&c.excerpt, 400)
+            ));
+        }
+    }
+    out
 }
 
 /// Numbered human-readable result list.
@@ -168,6 +245,12 @@ pub fn render_hits(hits: &[Hit]) -> String {
                 }
                 if !e.after.trim().is_empty() {
                     out.push_str(&format!("   → {}\n", snippet(&e.after, 120)));
+                }
+            }
+            HitKind::Figure => {
+                out.push_str(&format!("   {}: {}\n", e.before, snippet(&e.text, 200)));
+                if !e.after.trim().is_empty() {
+                    out.push_str(&format!("   ← {}\n", snippet(&e.after, 240)));
                 }
             }
         }
@@ -199,6 +282,7 @@ pub fn ref_of(e: &Entry) -> String {
     match e.kind {
         HitKind::Chunk => format!("c{}", e.id),
         HitKind::Equation => format!("e{}", e.id),
+        HitKind::Figure => format!("f{}", e.id),
     }
 }
 

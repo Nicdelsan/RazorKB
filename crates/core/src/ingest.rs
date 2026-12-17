@@ -5,6 +5,7 @@
 
 use crate::chunk::{ChunkConfig, chunk_blocks};
 use crate::embed::{EmbedError, Embedder};
+use crate::figures::extract_figures;
 use crate::parse::{ParseError, ParsedDoc, from_markdown, from_sdk_json};
 use crate::scan::{ScanError, ScannedFile, SourceKind, plan, scan_folder};
 use crate::store::{DocMeta, Store, StoreError};
@@ -142,6 +143,8 @@ pub struct Report {
     pub failed: Vec<(PathBuf, String)>,
     /// Chunks embedded during this run (new, edited, or previously unembedded).
     pub embedded: usize,
+    /// Figures stored during this run (found in newly parsed documents).
+    pub figures: usize,
     /// Why embedding stopped, if it did. Documents are stored and keyword-searchable regardless.
     pub embed_error: Option<String>,
 }
@@ -159,7 +162,7 @@ fn process(
     pdf: &dyn PdfParser,
     cfg: &IngestConfig,
     file: &ScannedFile,
-) -> Result<(), IngestError> {
+) -> Result<usize, IngestError> {
     let abs = root.join(&file.rel_path);
     let doc = match file.kind {
         SourceKind::Pdf => pdf.parse_pdf(&abs)?,
@@ -172,13 +175,14 @@ fn process(
         }
     };
     let chunked = chunk_blocks(&doc.blocks, &cfg.chunk);
+    let figures = extract_figures(&doc.blocks);
     let pages = doc.blocks.iter().map(|b| b.page).max().unwrap_or(1);
     let title = doc.title.clone().or_else(|| {
         file.rel_path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
     });
-    store.replace_document(
+    store.replace_document_with_figures(
         &DocMeta {
             path: file.rel_path.clone(),
             kind: file.kind,
@@ -188,8 +192,9 @@ fn process(
             pages,
         },
         &chunked,
+        &figures,
     )?;
-    Ok(())
+    Ok(figures.len())
 }
 
 pub fn ingest_folder(
@@ -225,7 +230,8 @@ pub fn ingest_folder(
     });
     for (file, is_new) in todo {
         match process(store, root, pdf, cfg, file) {
-            Ok(()) => {
+            Ok(n_figures) => {
+                report.figures += n_figures;
                 if is_new {
                     report.added += 1;
                 } else {
@@ -656,6 +662,85 @@ mod tests {
         });
         let total = s.stats().unwrap().chunks as usize;
         assert_eq!(last, Some((total, total)));
+    }
+
+    // ---- figures ----
+
+    fn figure_json() -> String {
+        serde_json::json!({"status": "Success", "pages": [{
+            "metadata": {"page_index": 1},
+            "ocr": {"image_width": 100, "image_height": 100, "blocks": [
+                {"order": 0, "label": "paragraph_title", "bbox": [1,2,3,4], "content": "3 Results"},
+                {"order": 1, "label": "text", "bbox": [1,2,3,4], "content": "The pressure drops sharply at the inlet, see Fig. 2a."},
+                {"order": 2, "label": "chart", "bbox": [10,20,110,80], "content": "<table><tr><td>untrusted</td></tr></table>"},
+                {"order": 3, "label": "figure_title", "bbox": [10,90,110,100], "content": "Fig. 2. Pressure along the wall: (a) near wall."},
+                {"order": 4, "label": "text", "bbox": [1,2,3,4], "content": "Fig. 2b shows the centerline recovery."}
+            ]}
+        }]})
+        .to_string()
+    }
+
+    struct FigureParser;
+    impl PdfParser for FigureParser {
+        fn parse_pdf(&self, _path: &Path) -> Result<ParsedDoc, IngestError> {
+            Ok(from_sdk_json(&figure_json())?)
+        }
+    }
+
+    #[test]
+    fn ingest_stores_figures_and_links_the_paragraphs_that_cite_them() {
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("a.pdf"), b"%PDF").unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let r = ingest_folder(
+            &mut s,
+            d.path(),
+            &FigureParser,
+            &IngestConfig::default(),
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((r.added, r.figures), (1, 1));
+        let figs = s.document_figures("a.pdf").unwrap();
+        assert_eq!(figs.len(), 1);
+        let f = &figs[0];
+        assert_eq!(
+            (f.label.as_str(), f.citation.page_start),
+            ("Fig. 2", 2),
+            "page_index 1 is page 2"
+        );
+        assert_eq!(f.kind, crate::figures::FigureKind::Chart);
+        assert_eq!(f.citing[0].panels, vec!["a", "b"]);
+        assert_eq!(f.citation.section_path, vec!["3 Results"]);
+        assert_eq!(
+            s.search_figures("pressure drops sharply", 3).unwrap()[0]
+                .entry
+                .id,
+            f.id
+        );
+        let again = ingest_folder(
+            &mut s,
+            d.path(),
+            &FigureParser,
+            &IngestConfig::default(),
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            (again.unchanged, again.figures),
+            (1, 0),
+            "nothing re-parsed, nothing re-stored"
+        );
+    }
+
+    #[test]
+    fn documents_without_figures_report_none() {
+        let d = corpus();
+        let mut s = Store::open_in_memory().unwrap();
+        let r = run(&mut s, d.path(), &Fake::new());
+        assert_eq!(r.figures, 0);
     }
 
     // ---- parsers ----

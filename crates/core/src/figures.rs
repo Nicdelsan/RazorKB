@@ -213,6 +213,8 @@ pub struct Figure {
     pub label: String,
     /// Caption text after the label ("" when uncaptioned).
     pub caption: String,
+    /// The caption block's text exactly as parsed, including the "Fig. 2." label ("" when uncaptioned).
+    pub raw_caption: String,
     pub page: u32,
     /// Union of the panel boxes (page coordinates of the parser); `None` if no image block was found.
     pub bbox: Option<[f32; 4]>,
@@ -296,6 +298,9 @@ fn build(
         number,
         label,
         caption: text,
+        raw_caption: caption_block
+            .map(|i| blocks[i].content.trim().to_string())
+            .unwrap_or_default(),
         page,
         bbox: union(&panels),
         panels,

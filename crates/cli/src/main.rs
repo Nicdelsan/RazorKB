@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use razorkb::{ModelArgs, Ref, hit_to_json, parse_ref, render_entry, render_hits};
+use razorkb::{ModelArgs, Ref, hit_to_json, parse_ref, render_entry, render_figure, render_hits};
 use razorkb_core::deep::{DeepOptions, deep_search};
 use razorkb_core::ingest::{
     CommandPdfParser, Event, IngestConfig, IngestError, JsonDirPdfParser, PdfParser, embed_missing,
@@ -59,11 +59,14 @@ enum Cmd {
         #[arg(short = 'k', long, default_value_t = 10)]
         limit: usize,
         /// Only equations
-        #[arg(long, conflicts_with = "chunks")]
+        #[arg(long, conflicts_with_all = ["chunks", "figures"])]
         equations: bool,
         /// Only text chunks
-        #[arg(long)]
+        #[arg(long, conflicts_with = "figures")]
         chunks: bool,
+        /// Only figures: matches the caption and the paragraphs that discuss each figure
+        #[arg(long, conflicts_with = "deep")]
+        figures: bool,
         /// Deeper search over text chunks: embedding-hybrid candidates, then the reranker when --rerank-url is set
         #[arg(long)]
         deep: bool,
@@ -209,6 +212,13 @@ fn ingest(
         report.removed,
         report.failed.len()
     );
+    if report.figures > 0 {
+        println!(
+            "{} figure{} found",
+            report.figures,
+            if report.figures == 1 { "" } else { "s" }
+        );
+    }
     for (path, why) in &report.failed {
         println!("failed: {}: {why}", path.display());
     }
@@ -274,6 +284,7 @@ fn main() -> Result<()> {
             limit,
             equations,
             chunks,
+            figures,
             deep,
             json,
             db,
@@ -305,9 +316,10 @@ fn main() -> Result<()> {
                     }
                 }
             } else {
-                let scope = match (equations, chunks) {
-                    (true, _) => Scope::Equations,
-                    (_, true) => Scope::Chunks,
+                let scope = match (equations, chunks, figures) {
+                    (true, _, _) => Scope::Equations,
+                    (_, true, _) => Scope::Chunks,
+                    (_, _, true) => Scope::Figures,
                     _ => Scope::All,
                 };
                 store.search(&query, limit, scope)?
@@ -324,7 +336,7 @@ fn main() -> Result<()> {
             let store = open_existing(&db)?;
             let id = match parse_ref(&reference).map_err(anyhow::Error::msg)? {
                 Ref::Chunk(id) => id,
-                Ref::Equation(_) => {
+                Ref::Equation(_) | Ref::Figure(_) => {
                     bail!("only chunks have embeddings; give a chunk reference such as c12")
                 }
             };
@@ -348,13 +360,14 @@ fn main() -> Result<()> {
         }
         Cmd::Show { reference, db } => {
             let store = open_existing(&db)?;
-            let entry = match parse_ref(&reference).map_err(anyhow::Error::msg)? {
-                Ref::Chunk(id) => store.chunk(id)?,
-                Ref::Equation(id) => store.equation(id)?,
+            let shown = match parse_ref(&reference).map_err(anyhow::Error::msg)? {
+                Ref::Chunk(id) => store.chunk(id)?.map(|e| render_entry(&e)),
+                Ref::Equation(id) => store.equation(id)?.map(|e| render_entry(&e)),
+                Ref::Figure(id) => store.figure(id)?.map(|f| render_figure(&f)),
             };
-            match entry {
-                Some(e) => {
-                    print!("{}", render_entry(&e));
+            match shown {
+                Some(text) => {
+                    print!("{text}");
                     Ok(())
                 }
                 None => bail!("{reference} not found"),

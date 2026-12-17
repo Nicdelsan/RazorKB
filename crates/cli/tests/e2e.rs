@@ -500,3 +500,91 @@ fn deep_search_falls_back_to_keyword_search_when_the_server_is_down() {
     let hits: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
     assert_eq!(hits[0]["doc_path"], "notes.md");
 }
+
+fn figure_corpus() -> (TempDir, TempDir) {
+    let corpus = tempdir().unwrap();
+    let parsed = tempdir().unwrap();
+    fs::write(corpus.path().join("paper.pdf"), b"%PDF-1.4 fake").unwrap();
+    let blocks = serde_json::json!([
+        {"order": 0, "label": "paragraph_title", "bbox": [1,2,3,4], "content": "3 Results"},
+        {"order": 1, "label": "text", "bbox": [1,2,3,4], "content": "The pressure drops sharply at the inlet, see Fig. 2a."},
+        {"order": 2, "label": "chart", "bbox": [10,20,110,80], "content": ""},
+        {"order": 3, "label": "figure_title", "bbox": [10,90,110,100], "content": "Fig. 2. Pressure along the wall."},
+        {"order": 4, "label": "text", "bbox": [1,2,3,4], "content": "Fig. 2b shows the centerline recovery."}
+    ]);
+    let doc = serde_json::json!({"status": "Success", "pages": [
+        {"metadata": {"page_index": 1}, "ocr": {"image_width": 100, "image_height": 100, "blocks": blocks}}
+    ]});
+    fs::write(parsed.path().join("paper.json"), doc.to_string()).unwrap();
+    (corpus, parsed)
+}
+
+#[test]
+fn figures_are_searched_and_shown_with_the_passages_that_cite_them() {
+    let (corpus, parsed) = figure_corpus();
+    let o = ingest(corpus.path(), parsed.path());
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert!(text(&o).0.contains("1 figure"), "{}", text(&o).0);
+
+    let hits = search_json(corpus.path(), &["pressure", "--figures"]);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["kind"], "figure");
+    let r = hits[0]["ref"].as_str().unwrap().to_string();
+    assert!(r.starts_with('f'));
+    let by_discussion = search_json(corpus.path(), &["centerline recovery", "--figures"]);
+    assert_eq!(by_discussion[0]["ref"], r.as_str());
+
+    let o = bin()
+        .args(["show", &r, "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{:?}", text(&o));
+    let out = text(&o).0;
+    for needle in [
+        "Fig. 2",
+        "Pressure along the wall",
+        "chart",
+        "panels a, b",
+        "drops sharply",
+        "p.2",
+    ] {
+        assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+    }
+    let o = bin()
+        .args(["show", "f9999", "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+}
+
+#[test]
+fn figures_flag_conflicts_with_other_scopes_and_deep() {
+    let (corpus, parsed) = figure_corpus();
+    assert!(ingest(corpus.path(), parsed.path()).status.success());
+    for extra in [["--equations"], ["--chunks"], ["--deep"]] {
+        let o = bin()
+            .args([
+                "search",
+                "pressure",
+                "--figures",
+                extra[0],
+                "--db",
+                &db(corpus.path()),
+            ])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "--figures with {}", extra[0]);
+    }
+}
+
+#[test]
+fn related_rejects_a_figure_reference() {
+    let (corpus, parsed) = figure_corpus();
+    assert!(ingest(corpus.path(), parsed.path()).status.success());
+    let o = bin()
+        .args(["related", "f1", "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).1.contains("chunk"), "{}", text(&o).1);
+}

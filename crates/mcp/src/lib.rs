@@ -9,7 +9,7 @@
 //! `handle` is pure (one request line in, at most one response line out) so it is fully testable
 //! without spawning a process.
 
-use razorkb::{Ref, hit_to_json, parse_ref};
+use razorkb::{Ref, figure_to_json, hit_to_json, parse_ref};
 use razorkb_core::deep::{DeepOptions, deep_search};
 use razorkb_core::embed::Embedder;
 use razorkb_core::rerank::Reranker;
@@ -62,7 +62,7 @@ fn tools() -> Value {
                 "properties": {
                     "query": {"type": "string", "description": "Words, a symbol such as alpha_L, or LaTeX"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
-                    "scope": {"type": "string", "enum": ["all", "chunks", "equations"], "default": "all"},
+                    "scope": {"type": "string", "enum": ["all", "chunks", "equations", "figures"], "default": "all"},
                     "deep": {"type": "boolean", "default": false, "description": "Slower, more thorough search over text chunks (embeddings + reranker). Only when the server has model servers configured; use for paraphrased questions."}
                 },
                 "required": ["query"]
@@ -161,14 +161,15 @@ fn call_tool(ctx: &Context, params: &Value) -> Value {
                 "all" => Scope::All,
                 "chunks" => Scope::Chunks,
                 "equations" => Scope::Equations,
+                "figures" => Scope::Figures,
                 other => {
                     return tool_error(format!(
-                        "invalid `scope` {other:?}; expected all, chunks or equations"
+                        "invalid `scope` {other:?}; expected all, chunks, equations or figures"
                     ));
                 }
             };
             if args["deep"].as_bool().unwrap_or(false) {
-                if scope == Scope::Equations {
+                if matches!(scope, Scope::Equations | Scope::Figures) {
                     return tool_error(
                         "deep search covers text chunks only; leave out `scope` or use \"chunks\"",
                     );
@@ -208,11 +209,12 @@ fn call_tool(ctx: &Context, params: &Value) -> Value {
             };
             let found = match parse_ref(r) {
                 Err(msg) => return tool_error(msg),
-                Ok(Ref::Chunk(id)) => store.chunk(id),
-                Ok(Ref::Equation(id)) => store.equation(id),
+                Ok(Ref::Chunk(id)) => store.chunk(id).map(|o| o.map(|e| entry_json(&e))),
+                Ok(Ref::Equation(id)) => store.equation(id).map(|o| o.map(|e| entry_json(&e))),
+                Ok(Ref::Figure(id)) => store.figure(id).map(|o| o.map(|f| figure_to_json(&f))),
             };
             match found {
-                Ok(Some(e)) => tool_json(entry_json(&e)),
+                Ok(Some(v)) => tool_json(v),
                 Ok(None) => tool_error(format!("{r} not found")),
                 Err(e) => tool_error(format!("lookup failed: {e}")),
             }
@@ -237,7 +239,7 @@ fn call_tool(ctx: &Context, params: &Value) -> Value {
             };
             let id = match parse_ref(r) {
                 Err(msg) => return tool_error(msg),
-                Ok(Ref::Equation(_)) => {
+                Ok(Ref::Equation(_) | Ref::Figure(_)) => {
                     return tool_error(
                         "only chunks have related passages; give a chunk reference such as c12",
                     );
@@ -678,6 +680,109 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    // ---- figures ----
+
+    fn figure_store() -> Store {
+        use razorkb_core::chunk::{Block, BlockKind};
+        let b = |kind, page, content: &str, bbox| Block {
+            kind,
+            page,
+            content: content.to_string(),
+            latex: None,
+            bbox,
+        };
+        let blocks = vec![
+            b(BlockKind::Heading(1), 1, "Results", None),
+            b(
+                BlockKind::Text,
+                2,
+                "The pressure drops sharply at the inlet, see Fig. 2a.",
+                None,
+            ),
+            b(BlockKind::Chart, 2, "", Some([10.0, 20.0, 110.0, 80.0])),
+            b(
+                BlockKind::Caption,
+                2,
+                "Fig. 2. Pressure along the wall.",
+                None,
+            ),
+        ];
+        let mut s = Store::open_in_memory().unwrap();
+        s.replace_document_with_figures(
+            &DocMeta {
+                path: "papers/f.pdf".into(),
+                kind: SourceKind::Pdf,
+                hash: "h".into(),
+                pipeline_version: 1,
+                title: Some("Wall Pressure".into()),
+                pages: 3,
+            },
+            &chunk_blocks(&blocks, &ChunkConfig::default()),
+            &razorkb_core::figures::extract_figures(&blocks),
+        )
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn search_scope_figures_finds_a_figure_by_caption_or_discussion() {
+        let s = figure_store();
+        for q in ["pressure along the wall", "drops sharply"] {
+            let hits = payload(&call(&s, "search", json!({"query": q, "scope": "figures"})));
+            assert_eq!(hits.as_array().unwrap().len(), 1, "{q}");
+            assert_eq!(hits[0]["kind"], "figure");
+            assert_eq!(hits[0]["label"], "Fig. 2");
+            assert!(hits[0]["ref"].as_str().unwrap().starts_with('f'));
+        }
+        let all = payload(&call(&s, "search", json!({"query": "pressure"})));
+        assert!(
+            all.as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["kind"] != "figure")
+        );
+    }
+
+    #[test]
+    fn get_a_figure_returns_caption_geometry_and_citing_passages() {
+        let s = figure_store();
+        let hit = payload(&call(
+            &s,
+            "search",
+            json!({"query": "pressure", "scope": "figures"}),
+        ));
+        let r = hit[0]["ref"].as_str().unwrap().to_string();
+        let f = payload(&call(&s, "get", json!({"ref": r})));
+        assert_eq!(f["label"], "Fig. 2");
+        assert_eq!(f["figure_kind"], "chart");
+        assert_eq!(f["page"], 2);
+        assert_eq!(f["bbox"], json!([10.0, 20.0, 110.0, 80.0]));
+        assert_eq!(f["citing"][0]["panels"], json!(["a"]));
+        assert!(
+            f["citing"][0]["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("drops sharply")
+        );
+        let missing = call(&s, "get", json!({"ref": "f999"}));
+        assert_eq!(missing["result"]["isError"], true);
+    }
+
+    #[test]
+    fn related_and_deep_refuse_figures_with_a_clear_message() {
+        let s = figure_store();
+        let c = ctx(&s, None, None);
+        let r = call_ctx(&c, "related", json!({"ref": "f1"}));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(text_of(&r, 0).contains("chunk"), "{}", text_of(&r, 0));
+        let d = call_ctx(
+            &c,
+            "search",
+            json!({"query": "x", "deep": true, "scope": "figures"}),
+        );
+        assert_eq!(d["result"]["isError"], true);
     }
 
     #[test]
