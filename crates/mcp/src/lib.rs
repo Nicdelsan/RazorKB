@@ -10,7 +10,10 @@
 //! without spawning a process.
 
 use razorkb::{Ref, hit_to_json, parse_ref};
-use razorkb_core::store::{DocInfo, Entry, Hit, Scope, Store};
+use razorkb_core::deep::{DeepOptions, deep_search};
+use razorkb_core::embed::Embedder;
+use razorkb_core::rerank::Reranker;
+use razorkb_core::store::{DocInfo, Entry, Hit, Scope, Store, StoreError};
 use serde_json::{Value, json};
 
 pub const MAX_LIMIT: usize = 50;
@@ -20,7 +23,9 @@ const PROTOCOL_FALLBACK: &str = "2024-11-05";
 const INSTRUCTIONS: &str = "RazorKB is a local knowledge base of scientific papers and notes. Use `search` to find \
 passages and equations (it understands LaTeX: `alpha_L` matches \\alpha_{\\mathrm{L}}); every hit carries a citation \
 (document, page, section). Use `get` with a hit's `ref` (c12 / e5) for the full text, and `get_source` or \
-`list_documents` to see what is indexed. Always cite document and page when you use a result.";
+`list_documents` to see what is indexed. Use `related` with a chunk ref (c12) to find similar passages across papers. `search` accepts `deep: true` \
+for slower, more thorough search (embeddings + reranking) when the server has it configured. Always cite document \
+and page when you use a result.";
 
 fn ok(id: &Value, result: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
@@ -38,6 +43,10 @@ fn tool_error(message: impl Into<String>) -> Value {
     tool_result(message.into(), true)
 }
 
+fn tool_json_with_note(v: Value, note: String) -> Value {
+    json!({"content": [{"type": "text", "text": v.to_string()}, {"type": "text", "text": note}], "isError": false})
+}
+
 fn tool_json(v: Value) -> Value {
     tool_result(v.to_string(), false)
 }
@@ -53,7 +62,8 @@ fn tools() -> Value {
                 "properties": {
                     "query": {"type": "string", "description": "Words, a symbol such as alpha_L, or LaTeX"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
-                    "scope": {"type": "string", "enum": ["all", "chunks", "equations"], "default": "all"}
+                    "scope": {"type": "string", "enum": ["all", "chunks", "equations"], "default": "all"},
+                    "deep": {"type": "boolean", "default": false, "description": "Slower, more thorough search over text chunks (embeddings + reranker). Only when the server has model servers configured; use for paraphrased questions."}
                 },
                 "required": ["query"]
             }
@@ -81,6 +91,19 @@ fn tools() -> Value {
             "name": "list_documents",
             "description": "List every indexed document with its title, pages, and counts of chunks and equations.",
             "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "related",
+            "description": "Passages similar to a given chunk (cosine similarity of stored embeddings), across all papers. Use to follow a topic from one paper to others. Needs no model server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string", "description": "A chunk reference such as c12 (equations have no embeddings)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 5},
+                    "model": {"type": "string", "description": "Embedding model whose vectors to use (default: the server's)"}
+                },
+                "required": ["ref"]
+            }
         }
     ])
 }
@@ -100,7 +123,29 @@ fn doc_json(d: &DocInfo) -> Value {
     json!({"path": d.path, "kind": d.kind, "title": d.title, "pages": d.pages, "chunks": d.chunks, "equations": d.equations})
 }
 
-fn call_tool(store: &Store, params: &Value) -> Value {
+/// What a request handler can use. The model servers are optional: without them the server offers
+/// keyword search, `get`, `get_source`, `list_documents` and `related` (stored vectors need no server).
+pub struct Context<'a> {
+    pub store: &'a Store,
+    pub embedder: Option<&'a dyn Embedder>,
+    pub reranker: Option<&'a dyn Reranker>,
+    /// Embedding model whose stored vectors `related` uses by default.
+    pub embed_model: String,
+}
+
+impl<'a> Context<'a> {
+    pub fn keyword_only(store: &'a Store) -> Self {
+        Self {
+            store,
+            embedder: None,
+            reranker: None,
+            embed_model: "embeddinggemma-2".into(),
+        }
+    }
+}
+
+fn call_tool(ctx: &Context, params: &Value) -> Value {
+    let store = ctx.store;
     let name = params["name"].as_str().unwrap_or("");
     let args = &params["arguments"];
     let arg_str = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -122,6 +167,36 @@ fn call_tool(store: &Store, params: &Value) -> Value {
                     ));
                 }
             };
+            if args["deep"].as_bool().unwrap_or(false) {
+                if scope == Scope::Equations {
+                    return tool_error(
+                        "deep search covers text chunks only; leave out `scope` or use \"chunks\"",
+                    );
+                }
+                let Some(embedder) = ctx.embedder else {
+                    return tool_error(
+                        "deep search is not configured on this server; start razorkb-mcp with --embed-url \
+                         (and optionally --rerank-url)",
+                    );
+                };
+                return match deep_search(
+                    store,
+                    embedder,
+                    ctx.reranker,
+                    query,
+                    limit,
+                    &DeepOptions::default(),
+                ) {
+                    Ok(hits) => tool_json(Value::Array(hits.iter().map(hit_to_json).collect())),
+                    Err(e) => match store.search(query, limit, Scope::Chunks) {
+                        Ok(hits) => tool_json_with_note(
+                            Value::Array(hits.iter().map(hit_to_json).collect()),
+                            format!("deep search failed ({e}); falling back to keyword search"),
+                        ),
+                        Err(e2) => tool_error(format!("search failed: {e2}")),
+                    },
+                };
+            }
             match store.search(query, limit, scope) {
                 Ok(hits) => tool_json(Value::Array(hits.iter().map(hit_to_json).collect())),
                 Err(e) => tool_error(format!("search failed: {e}")),
@@ -154,6 +229,37 @@ fn call_tool(store: &Store, params: &Value) -> Value {
                 Err(e) => tool_error(format!("lookup failed: {e}")),
             }
         }
+        "related" => {
+            let Some(r) = arg_str("ref") else {
+                return tool_error(
+                    "missing required argument `ref` (a chunk reference such as c12)",
+                );
+            };
+            let id = match parse_ref(r) {
+                Err(msg) => return tool_error(msg),
+                Ok(Ref::Equation(_)) => {
+                    return tool_error(
+                        "only chunks have related passages; give a chunk reference such as c12",
+                    );
+                }
+                Ok(Ref::Chunk(id)) => id,
+            };
+            let limit = args["limit"]
+                .as_u64()
+                .map_or(5, |n| (n as usize).clamp(1, MAX_LIMIT));
+            let model = arg_str("model").unwrap_or(&ctx.embed_model);
+            match store.related(id, model, limit) {
+                Ok(hits) => tool_json(Value::Array(hits.iter().map(hit_to_json).collect())),
+                Err(StoreError::NoEmbedding { .. }) => match store.chunk(id) {
+                    Ok(None) => tool_error(format!("{r} not found")),
+                    _ => tool_error(format!(
+                        "no embedding of model {model:?} for {r}; run `razorkb embed --embed-url <server> \
+                         --embed-model {model}` first"
+                    )),
+                },
+                Err(e) => tool_error(format!("related failed: {e}")),
+            }
+        }
         "list_documents" => match store.documents() {
             Ok(docs) => tool_json(Value::Array(docs.iter().map(doc_json).collect())),
             Err(e) => tool_error(format!("listing failed: {e}")),
@@ -163,7 +269,7 @@ fn call_tool(store: &Store, params: &Value) -> Value {
 }
 
 /// Handle one JSON-RPC message. Returns the serialized response, or `None` for notifications.
-pub fn handle(store: &Store, line: &str) -> Option<String> {
+pub fn handle_with(ctx: &Context, line: &str) -> Option<String> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(error(&Value::Null, -32700, &format!("parse error: {e}"))),
@@ -182,9 +288,14 @@ pub fn handle(store: &Store, line: &str) -> Option<String> {
         ),
         "ping" => ok(&id, json!({})),
         "tools/list" => ok(&id, json!({"tools": tools()})),
-        "tools/call" => ok(&id, call_tool(store, &req["params"])),
+        "tools/call" => ok(&id, call_tool(ctx, &req["params"])),
         _ => error(&id, -32601, &format!("method not found: {method}")),
     })
+}
+
+/// `handle_with` for a keyword-only server.
+pub fn handle(store: &Store, line: &str) -> Option<String> {
+    handle_with(&Context::keyword_only(store), line)
 }
 
 #[cfg(test)]
@@ -336,7 +447,12 @@ mod tests {
         );
         let tools = r["result"]["tools"].as_array().unwrap();
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["search", "get", "get_source", "list_documents"]);
+        assert_eq!(
+            names,
+            vec!["search", "get", "get_source", "list_documents", "related"]
+        );
+        let search_props = &tools[0]["inputSchema"]["properties"];
+        assert_eq!(search_props["deep"]["type"], "boolean");
         for t in tools {
             assert!(t["description"].as_str().unwrap().len() > 20, "{t}");
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -464,5 +580,251 @@ mod tests {
                 .unwrap()
                 .contains("unknown tool")
         );
+    }
+
+    // ---- related passages and deep search ----
+
+    use razorkb_core::embed::EmbedError;
+    use razorkb_core::rerank::RerankError;
+    use std::cell::RefCell;
+
+    struct FakeEmbedder {
+        fail: bool,
+    }
+    impl Embedder for FakeEmbedder {
+        fn model_id(&self) -> &str {
+            "fake"
+        }
+        fn embed_documents(&self, _t: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            unreachable!()
+        }
+        fn embed_query(&self, _q: &str) -> Result<Vec<f32>, EmbedError> {
+            if self.fail {
+                Err(EmbedError::BadResponse("down".into()))
+            } else {
+                Ok(vec![1.0, 0.0])
+            }
+        }
+    }
+    struct ReverseReranker {
+        calls: RefCell<usize>,
+    }
+    impl Reranker for ReverseReranker {
+        fn model_id(&self) -> &str {
+            "reverse"
+        }
+        fn rerank(&self, _q: &str, docs: &[String]) -> Result<Vec<usize>, RerankError> {
+            *self.calls.borrow_mut() += 1;
+            Ok((0..docs.len()).rev().collect())
+        }
+    }
+
+    /// Three single-chunk documents with hand-made 2-d vectors for model "fake".
+    fn embedded_store() -> (Store, Vec<i64>) {
+        let mut s = Store::open_in_memory().unwrap();
+        for (path, text) in [
+            ("a.pdf", "cavitation inception in nozzles"),
+            ("b.pdf", "vapor pocket formation near the throat"),
+            ("c.pdf", "dissolved carbon dioxide solubility"),
+        ] {
+            s.replace_document(
+                &DocMeta {
+                    path: path.into(),
+                    kind: SourceKind::Pdf,
+                    hash: "h".into(),
+                    pipeline_version: 1,
+                    title: Some(format!("Title {path}")),
+                    pages: 1,
+                },
+                &chunk_blocks(&[txt(1, text)], &ChunkConfig::default()),
+            )
+            .unwrap();
+        }
+        let ids: Vec<i64> = s
+            .chunks_missing_embeddings("fake")
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        s.set_chunk_embeddings(
+            "fake",
+            &[
+                (ids[0], vec![0.0, 1.0]),
+                (ids[1], vec![1.0, 0.0]),
+                (ids[2], vec![-1.0, 0.0]),
+            ],
+        )
+        .unwrap();
+        (s, ids)
+    }
+    fn ctx<'a>(
+        store: &'a Store,
+        e: Option<&'a dyn Embedder>,
+        r: Option<&'a dyn Reranker>,
+    ) -> Context<'a> {
+        Context {
+            store,
+            embedder: e,
+            reranker: r,
+            embed_model: "fake".into(),
+        }
+    }
+    fn call_ctx(c: &Context, tool: &str, args: Value) -> Value {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
+        serde_json::from_str(&handle_with(c, &req.to_string()).unwrap()).unwrap()
+    }
+    fn text_of(resp: &Value, i: usize) -> String {
+        resp["result"]["content"][i]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn related_returns_similar_chunks_with_citations_excluding_the_chunk_itself() {
+        let (s, ids) = embedded_store();
+        let c = ctx(&s, None, None);
+        let r = call_ctx(&c, "related", json!({"ref": format!("c{}", ids[1])}));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let hits: Value = serde_json::from_str(&text_of(&r, 0)).unwrap();
+        let refs: Vec<_> = hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["ref"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(refs, vec![format!("c{}", ids[0]), format!("c{}", ids[2])]);
+        assert_eq!(hits[0]["doc_path"], "a.pdf");
+        assert!(hits[0]["score"].as_f64().unwrap() > hits[1]["score"].as_f64().unwrap());
+        let limited = call_ctx(
+            &c,
+            "related",
+            json!({"ref": format!("c{}", ids[1]), "limit": 1}),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&text_of(&limited, 0))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn related_errors_tell_the_agent_what_to_do() {
+        let (s, ids) = embedded_store();
+        let c = ctx(&s, None, None);
+        let on_eq = call_ctx(&c, "related", json!({"ref": "e1"}));
+        assert_eq!(on_eq["result"]["isError"], true);
+        assert!(text_of(&on_eq, 0).contains("chunk"));
+        let missing = call_ctx(&c, "related", json!({"ref": "c99999"}));
+        assert!(text_of(&missing, 0).contains("not found"));
+        let no_args = call_ctx(&c, "related", json!({}));
+        assert_eq!(no_args["result"]["isError"], true);
+        let other_model = call_ctx(
+            &c,
+            "related",
+            json!({"ref": format!("c{}", ids[0]), "model": "never-embedded"}),
+        );
+        assert_eq!(other_model["result"]["isError"], true);
+        assert!(text_of(&other_model, 0).contains("razorkb embed"));
+    }
+
+    #[test]
+    fn deep_search_needs_a_configured_embedder() {
+        let (s, _) = embedded_store();
+        let r = call_ctx(
+            &ctx(&s, None, None),
+            "search",
+            json!({"query": "cavitation", "deep": true}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(text_of(&r, 0).contains("not configured"));
+    }
+
+    #[test]
+    fn deep_search_returns_chunks_and_uses_the_reranker_when_present() {
+        let (s, ids) = embedded_store();
+        let e = FakeEmbedder { fail: false };
+        let rr = ReverseReranker {
+            calls: RefCell::new(0),
+        };
+        let plain = call_ctx(
+            &ctx(&s, Some(&e), None),
+            "search",
+            json!({"query": "cavitation", "deep": true, "limit": 3}),
+        );
+        assert_eq!(plain["result"]["isError"], false, "{plain}");
+        let hybrid: Value = serde_json::from_str(&text_of(&plain, 0)).unwrap();
+        assert_eq!(
+            hybrid[0]["ref"],
+            format!("c{}", ids[0]),
+            "keyword match first in the hybrid ranking"
+        );
+        assert!(
+            hybrid
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["kind"] == "chunk")
+        );
+        let deep = call_ctx(
+            &ctx(&s, Some(&e), Some(&rr)),
+            "search",
+            json!({"query": "cavitation", "deep": true, "limit": 3}),
+        );
+        let reranked: Value = serde_json::from_str(&text_of(&deep, 0)).unwrap();
+        assert_eq!(
+            reranked[0]["ref"], hybrid[2]["ref"],
+            "the reranker (which reverses) decides the order"
+        );
+        assert_eq!(*rr.calls.borrow(), 1);
+        assert_eq!(
+            deep["result"]["content"].as_array().unwrap().len(),
+            1,
+            "no note when everything worked"
+        );
+    }
+
+    #[test]
+    fn a_failing_embedding_server_falls_back_to_keyword_results_with_a_note() {
+        let (s, ids) = embedded_store();
+        let e = FakeEmbedder { fail: true };
+        let r = call_ctx(
+            &ctx(&s, Some(&e), None),
+            "search",
+            json!({"query": "cavitation", "deep": true}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let hits: Value = serde_json::from_str(&text_of(&r, 0)).unwrap();
+        assert_eq!(hits[0]["ref"], format!("c{}", ids[0]));
+        assert!(
+            text_of(&r, 1).contains("falling back to keyword search"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn deep_search_is_for_chunks_only() {
+        let (s, _) = embedded_store();
+        let e = FakeEmbedder { fail: false };
+        let r = call_ctx(
+            &ctx(&s, Some(&e), None),
+            "search",
+            json!({"query": "x", "deep": true, "scope": "equations"}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(text_of(&r, 0).contains("chunks"));
+    }
+
+    #[test]
+    fn instructions_mention_related_and_deep_search() {
+        let r = rpc(
+            &store(),
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
+        );
+        let text = r["result"]["instructions"].as_str().unwrap();
+        assert!(text.contains("related") && text.contains("deep"), "{text}");
     }
 }

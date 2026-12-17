@@ -2,6 +2,69 @@
 
 use razorkb_core::store::{Citation, Entry, Hit, HitKind};
 
+/// Local model servers (OpenAI-compatible; see scripts/serve-embed.sh and scripts/serve-rerank.sh).
+/// Shared by `razorkb` and `razorkb-mcp`.
+#[derive(clap::Args, Clone, Debug)]
+pub struct ModelArgs {
+    /// Embedding server, e.g. http://127.0.0.1:18521
+    #[arg(long, env = "RAZORKB_EMBED_URL")]
+    pub embed_url: Option<String>,
+    /// Embedding model name; known names (embeddinggemma-2, nomic-v1.5, qwen3-embedding-*) get their prompts
+    #[arg(long, env = "RAZORKB_EMBED_MODEL", default_value = "embeddinggemma-2")]
+    pub embed_model: String,
+    /// Override the model's query prefix
+    #[arg(long)]
+    pub embed_query_prefix: Option<String>,
+    /// Override the model's document prefix
+    #[arg(long)]
+    pub embed_doc_prefix: Option<String>,
+    /// Reranking server, e.g. http://127.0.0.1:18522
+    #[arg(long, env = "RAZORKB_RERANK_URL")]
+    pub rerank_url: Option<String>,
+    #[arg(
+        long,
+        env = "RAZORKB_RERANK_MODEL",
+        default_value = "qwen3-reranker-0.6b"
+    )]
+    pub rerank_model: String,
+}
+
+impl Default for ModelArgs {
+    fn default() -> Self {
+        Self {
+            embed_url: None,
+            embed_model: "embeddinggemma-2".into(),
+            embed_query_prefix: None,
+            embed_doc_prefix: None,
+            rerank_url: None,
+            rerank_model: "qwen3-reranker-0.6b".into(),
+        }
+    }
+}
+
+impl ModelArgs {
+    /// The embedder, if `--embed-url` was given: the model's preset prompts, then individual overrides.
+    pub fn embedder(&self) -> Option<razorkb_core::embed::HttpEmbedder> {
+        let mut e = razorkb_core::embed::HttpEmbedder::preset(
+            self.embed_url.as_deref()?,
+            &self.embed_model,
+        );
+        if let Some(q) = &self.embed_query_prefix {
+            e = e.with_query_prefix(q);
+        }
+        if let Some(d) = &self.embed_doc_prefix {
+            e = e.with_doc_prefix(d);
+        }
+        Some(e)
+    }
+
+    pub fn reranker(&self) -> Option<razorkb_core::rerank::HttpReranker> {
+        self.rerank_url
+            .as_deref()
+            .map(|u| razorkb_core::rerank::HttpReranker::new(u, &self.rerank_model))
+    }
+}
+
 /// A stable handle for a stored item, as printed in search results: `c12` (chunk) or `e5` (equation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ref {
@@ -177,6 +240,55 @@ mod tests {
             },
             score: 0.9,
         }
+    }
+
+    #[test]
+    fn model_args_without_urls_configure_nothing() {
+        let m = ModelArgs::default();
+        assert!(m.embedder().is_none() && m.reranker().is_none());
+    }
+
+    #[test]
+    fn model_args_build_clients_with_preset_prompts_and_individual_overrides() {
+        use razorkb_core::embed::Embedder;
+        use razorkb_core::mock::{MockConfig, MockLlama};
+        let mock = MockLlama::start(MockConfig::default());
+        let m = ModelArgs {
+            embed_url: Some(mock.base_url()),
+            embed_model: "nomic-v1.5".into(),
+            ..Default::default()
+        };
+        let e = m.embedder().unwrap();
+        assert_eq!(e.model_id(), "nomic-v1.5");
+        e.embed_documents(&["d".to_string()]).unwrap();
+        e.embed_query("q").unwrap();
+        let only_query = ModelArgs {
+            embed_query_prefix: Some("Q: ".into()),
+            ..m.clone()
+        };
+        let e2 = only_query.embedder().unwrap();
+        e2.embed_documents(&["d".to_string()]).unwrap();
+        e2.embed_query("q").unwrap();
+        assert_eq!(
+            mock.received_inputs(),
+            vec![
+                "search_document: d",
+                "search_query: q",
+                "search_document: d",
+                "Q: q"
+            ],
+            "an override replaces only the prefix it names"
+        );
+        let r = ModelArgs {
+            rerank_url: Some(mock.base_url()),
+            ..Default::default()
+        }
+        .reranker()
+        .unwrap();
+        assert_eq!(
+            razorkb_core::rerank::Reranker::model_id(&r),
+            "qwen3-reranker-0.6b"
+        );
     }
 
     #[test]

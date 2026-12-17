@@ -49,6 +49,18 @@ impl HttpEmbedder {
         self
     }
 
+    /// Replace only the query prefix, keeping the document prefix.
+    pub fn with_query_prefix(mut self, prefix: &str) -> Self {
+        self.query_prefix = prefix.to_string();
+        self
+    }
+
+    /// Replace only the document prefix, keeping the query prefix.
+    pub fn with_doc_prefix(mut self, prefix: &str) -> Self {
+        self.doc_prefix = prefix.to_string();
+        self
+    }
+
     pub fn with_batch(mut self, batch: usize) -> Self {
         self.batch = batch.max(1);
         self
@@ -367,6 +379,23 @@ mod tests {
                 "preset {name}"
             );
         }
+    }
+
+    #[test]
+    fn prefixes_can_be_overridden_one_at_a_time() {
+        let mock = MockLlama::start(MockConfig::default());
+        let e = HttpEmbedder::preset(&mock.base_url(), "nomic-v1.5").with_query_prefix("Q: ");
+        e.embed_documents(&[s("d")]).unwrap();
+        e.embed_query("q").unwrap();
+        assert_eq!(
+            mock.received_inputs(),
+            vec!["search_document: d", "Q: q"],
+            "doc prefix kept from the preset"
+        );
+        let e2 = HttpEmbedder::preset(&mock.base_url(), "nomic-v1.5").with_doc_prefix("");
+        e2.embed_documents(&[s("d")]).unwrap();
+        e2.embed_query("q").unwrap();
+        assert_eq!(mock.received_inputs()[2..], ["d", "search_query: q"]);
     }
 
     #[test]

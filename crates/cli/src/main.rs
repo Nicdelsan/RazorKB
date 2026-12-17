@@ -1,14 +1,13 @@
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
-use razorkb::{Ref, hit_to_json, parse_ref, render_entry, render_hits};
+use clap::{Parser, Subcommand};
+use razorkb::{ModelArgs, Ref, hit_to_json, parse_ref, render_entry, render_hits};
 use razorkb_core::deep::{DeepOptions, deep_search};
-use razorkb_core::embed::HttpEmbedder;
 use razorkb_core::ingest::{
     CommandPdfParser, Event, IngestConfig, IngestError, JsonDirPdfParser, PdfParser, embed_missing,
     ingest_folder,
 };
 use razorkb_core::parse::ParsedDoc;
-use razorkb_core::rerank::{HttpReranker, Reranker};
+use razorkb_core::rerank::Reranker;
 use razorkb_core::store::{Scope, Store};
 use std::path::{Path, PathBuf};
 
@@ -21,53 +20,6 @@ use std::path::{Path, PathBuf};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
-}
-
-/// Local model servers (OpenAI-compatible; see scripts/serve-embed.sh and scripts/serve-rerank.sh).
-#[derive(Args, Clone, Default)]
-struct ModelArgs {
-    /// Embedding server, e.g. http://127.0.0.1:18521
-    #[arg(long, env = "RAZORKB_EMBED_URL")]
-    embed_url: Option<String>,
-    /// Embedding model name; known names (embeddinggemma-2, nomic-v1.5, qwen3-embedding-*) get their prompts
-    #[arg(long, env = "RAZORKB_EMBED_MODEL", default_value = "embeddinggemma-2")]
-    embed_model: String,
-    /// Override the model's query prefix
-    #[arg(long)]
-    embed_query_prefix: Option<String>,
-    /// Override the model's document prefix
-    #[arg(long)]
-    embed_doc_prefix: Option<String>,
-    /// Reranking server, e.g. http://127.0.0.1:18522
-    #[arg(long, env = "RAZORKB_RERANK_URL")]
-    rerank_url: Option<String>,
-    #[arg(
-        long,
-        env = "RAZORKB_RERANK_MODEL",
-        default_value = "qwen3-reranker-0.6b"
-    )]
-    rerank_model: String,
-}
-
-impl ModelArgs {
-    fn embedder(&self) -> Option<HttpEmbedder> {
-        let url = self.embed_url.as_deref()?;
-        let preset = HttpEmbedder::preset(url, &self.embed_model);
-        if self.embed_query_prefix.is_none() && self.embed_doc_prefix.is_none() {
-            return Some(preset);
-        }
-        let (q, d) = (
-            self.embed_query_prefix.clone().unwrap_or_default(),
-            self.embed_doc_prefix.clone().unwrap_or_default(),
-        );
-        Some(HttpEmbedder::new(url, &self.embed_model).with_prompts(&q, &d))
-    }
-
-    fn reranker(&self) -> Option<HttpReranker> {
-        self.rerank_url
-            .as_deref()
-            .map(|u| HttpReranker::new(u, &self.rerank_model))
-    }
 }
 
 #[derive(Subcommand)]
