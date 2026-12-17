@@ -216,14 +216,15 @@ pub fn from_sdk_json(json: &str) -> Result<ParsedDoc, ParseError> {
                     None,
                     bbox,
                 ),
-                "image" | "chart" => block(BlockKind::Figure, page_no, String::new(), None, bbox),
+                "image" => block(BlockKind::Figure, page_no, String::new(), None, bbox),
+                "chart" => block(BlockKind::Chart, page_no, String::new(), None, bbox),
                 "reference_content" => block(BlockKind::Reference, page_no, content, None, bbox),
                 "inline_formula" => {
                     block(BlockKind::Text, page_no, format!("${content}$"), None, bbox)
                 }
                 _ => block(BlockKind::Text, page_no, content, None, bbox),
             };
-            let empty_ok = matches!(made.kind, BlockKind::Figure);
+            let empty_ok = matches!(made.kind, BlockKind::Figure | BlockKind::Chart);
             if made.content.trim().is_empty() && !empty_ok {
                 continue;
             }
@@ -443,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn images_and_charts_are_kept_as_empty_figures() {
+    fn images_and_charts_are_kept_as_empty_blocks_of_their_own_kind() {
         let json = doc(&[
             (0, 0, "image", ""),
             (
@@ -454,7 +455,7 @@ mod tests {
             ),
         ]);
         let d = from_sdk_json(&json).unwrap();
-        assert_eq!(kinds(&d), vec![BlockKind::Figure, BlockKind::Figure]);
+        assert_eq!(kinds(&d), vec![BlockKind::Figure, BlockKind::Chart]);
         assert!(
             d.blocks.iter().all(|b| b.content.is_empty()),
             "chart table text is not trusted"

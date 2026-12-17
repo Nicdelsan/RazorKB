@@ -17,6 +17,8 @@ pub enum BlockKind {
     Figure,
     Table,
     Caption,
+    /// A data plot (the parser labelled it `chart`); empty content, kept for figure extraction.
+    Chart,
     /// Bibliography entry; kept in the block list for provenance but never chunked or indexed.
     Reference,
 }

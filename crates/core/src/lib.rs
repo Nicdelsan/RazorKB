@@ -1,6 +1,7 @@
 pub mod chunk;
 pub mod deep;
 pub mod embed;
+pub mod figures;
 pub mod fusion;
 mod http;
 pub mod ingest;
