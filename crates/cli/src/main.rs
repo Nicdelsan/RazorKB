@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use razorkb::{Ref, hit_to_json, parse_ref, render_entry, render_hits};
+use razorkb_core::deep::{DeepOptions, deep_search};
+use razorkb_core::embed::HttpEmbedder;
 use razorkb_core::ingest::{
-    CommandPdfParser, Event, IngestConfig, IngestError, JsonDirPdfParser, PdfParser, ingest_folder,
+    CommandPdfParser, Event, IngestConfig, IngestError, JsonDirPdfParser, PdfParser, embed_missing,
+    ingest_folder,
 };
 use razorkb_core::parse::ParsedDoc;
+use razorkb_core::rerank::{HttpReranker, Reranker};
 use razorkb_core::store::{Scope, Store};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +21,53 @@ use std::path::{Path, PathBuf};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Local model servers (OpenAI-compatible; see scripts/serve-embed.sh and scripts/serve-rerank.sh).
+#[derive(Args, Clone, Default)]
+struct ModelArgs {
+    /// Embedding server, e.g. http://127.0.0.1:18521
+    #[arg(long, env = "RAZORKB_EMBED_URL")]
+    embed_url: Option<String>,
+    /// Embedding model name; known names (embeddinggemma-2, nomic-v1.5, qwen3-embedding-*) get their prompts
+    #[arg(long, env = "RAZORKB_EMBED_MODEL", default_value = "embeddinggemma-2")]
+    embed_model: String,
+    /// Override the model's query prefix
+    #[arg(long)]
+    embed_query_prefix: Option<String>,
+    /// Override the model's document prefix
+    #[arg(long)]
+    embed_doc_prefix: Option<String>,
+    /// Reranking server, e.g. http://127.0.0.1:18522
+    #[arg(long, env = "RAZORKB_RERANK_URL")]
+    rerank_url: Option<String>,
+    #[arg(
+        long,
+        env = "RAZORKB_RERANK_MODEL",
+        default_value = "qwen3-reranker-0.6b"
+    )]
+    rerank_model: String,
+}
+
+impl ModelArgs {
+    fn embedder(&self) -> Option<HttpEmbedder> {
+        let url = self.embed_url.as_deref()?;
+        let preset = HttpEmbedder::preset(url, &self.embed_model);
+        if self.embed_query_prefix.is_none() && self.embed_doc_prefix.is_none() {
+            return Some(preset);
+        }
+        let (q, d) = (
+            self.embed_query_prefix.clone().unwrap_or_default(),
+            self.embed_doc_prefix.clone().unwrap_or_default(),
+        );
+        Some(HttpEmbedder::new(url, &self.embed_model).with_prompts(&q, &d))
+    }
+
+    fn reranker(&self) -> Option<HttpReranker> {
+        self.rerank_url
+            .as_deref()
+            .map(|u| HttpReranker::new(u, &self.rerank_model))
+    }
 }
 
 #[derive(Subcommand)]
@@ -40,6 +91,15 @@ enum Cmd {
         ocr_minicpm: bool,
         #[arg(long, default_value = "http://127.0.0.1:18499")]
         ocr_url: String,
+        #[command(flatten)]
+        models: ModelArgs,
+    },
+    /// Embed every chunk that has no vector yet (backfill, or after switching --embed-model)
+    Embed {
+        #[arg(long, env = "RAZORKB_DB", default_value = ".razorkb/kb.sqlite")]
+        db: PathBuf,
+        #[command(flatten)]
+        models: ModelArgs,
     },
     /// Search chunks and equations (BM25, LaTeX-aware). Every result is cited with paper, page and section.
     Search {
@@ -52,7 +112,25 @@ enum Cmd {
         /// Only text chunks
         #[arg(long)]
         chunks: bool,
+        /// Deeper search over text chunks: embedding-hybrid candidates, then the reranker when --rerank-url is set
+        #[arg(long)]
+        deep: bool,
         /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "RAZORKB_DB", default_value = ".razorkb/kb.sqlite")]
+        db: PathBuf,
+        #[command(flatten)]
+        models: ModelArgs,
+    },
+    /// Passages similar to a chunk (cosine similarity of stored embeddings; needs no model server)
+    Related {
+        /// A chunk reference such as c12
+        reference: String,
+        #[arg(short = 'k', long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long, env = "RAZORKB_EMBED_MODEL", default_value = "embeddinggemma-2")]
+        embed_model: String,
         #[arg(long)]
         json: bool,
         #[arg(long, env = "RAZORKB_DB", default_value = ".razorkb/kb.sqlite")]
@@ -64,7 +142,7 @@ enum Cmd {
         #[arg(long, env = "RAZORKB_DB", default_value = ".razorkb/kb.sqlite")]
         db: PathBuf,
     },
-    /// Counts of stored documents, chunks and equations
+    /// Counts of stored documents, chunks, equations and embeddings
     Stats {
         #[arg(long, env = "RAZORKB_DB", default_value = ".razorkb/kb.sqlite")]
         db: PathBuf,
@@ -102,6 +180,7 @@ fn ingest(
     ocr_args: Vec<String>,
     ocr_minicpm: bool,
     ocr_url: String,
+    models: ModelArgs,
 ) -> Result<()> {
     if !folder.is_dir() {
         bail!("not a directory: {}", folder.display());
@@ -146,6 +225,7 @@ fn ingest(
         Box::new(NoPdfParser)
     };
 
+    let embedder = models.embedder();
     let mut total = 0usize;
     let mut done = 0usize;
     let report = ingest_folder(
@@ -153,10 +233,12 @@ fn ingest(
         &folder,
         parser.as_ref(),
         &IngestConfig::default(),
-        None,
+        embedder
+            .as_ref()
+            .map(|e| e as &dyn razorkb_core::embed::Embedder),
         &mut |e| match e {
             Event::Start { to_process } => total = to_process,
-            Event::Embedding { .. } => {}
+            Event::Embedding { done, total } => eprintln!("[embedding {done}/{total}]"),
             Event::Processed { path, ok } => {
                 done += 1;
                 eprintln!(
@@ -178,7 +260,28 @@ fn ingest(
     for (path, why) in &report.failed {
         println!("failed: {}: {why}", path.display());
     }
+    if embedder.is_some() {
+        println!(
+            "embedded {} chunks (model {})",
+            report.embedded, models.embed_model
+        );
+        if let Some(why) = &report.embed_error {
+            println!(
+                "embedding failed: {why} (documents are stored; run `razorkb embed` to retry)"
+            );
+        }
+    }
     println!("database: {}", db.display());
+    Ok(())
+}
+
+fn print_hits(hits: &[razorkb_core::store::Hit], json: bool) -> Result<()> {
+    if json {
+        let v: Vec<_> = hits.iter().map(hit_to_json).collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!("{}", render_hits(hits));
+    }
     Ok(())
 }
 
@@ -192,6 +295,7 @@ fn main() -> Result<()> {
             ocr_args,
             ocr_minicpm,
             ocr_url,
+            models,
         } => ingest(
             folder,
             db,
@@ -200,29 +304,95 @@ fn main() -> Result<()> {
             ocr_args,
             ocr_minicpm,
             ocr_url,
+            models,
         ),
+        Cmd::Embed { db, models } => {
+            let Some(embedder) = models.embedder() else {
+                bail!("`razorkb embed` needs --embed-url (or RAZORKB_EMBED_URL)");
+            };
+            let mut store = open_existing(&db)?;
+            let n = embed_missing(&mut store, &embedder, &mut |done, total| {
+                eprintln!("[embedding {done}/{total}]")
+            })?;
+            println!("embedded {n} chunks (model {})", models.embed_model);
+            Ok(())
+        }
         Cmd::Search {
             query,
             limit,
             equations,
             chunks,
+            deep,
+            json,
+            db,
+            models,
+        } => {
+            let store = open_existing(&db)?;
+            let hits = if deep {
+                if equations {
+                    bail!("--deep searches text chunks only; drop --equations");
+                }
+                let Some(embedder) = models.embedder() else {
+                    bail!("--deep needs --embed-url (and optionally --rerank-url)");
+                };
+                let reranker = models.reranker();
+                match deep_search(
+                    &store,
+                    &embedder,
+                    reranker.as_ref().map(|r| r as &dyn Reranker),
+                    &query,
+                    limit,
+                    &DeepOptions::default(),
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: deep search failed ({e}); falling back to keyword search"
+                        );
+                        store.search(&query, limit, Scope::Chunks)?
+                    }
+                }
+            } else {
+                let scope = match (equations, chunks) {
+                    (true, _) => Scope::Equations,
+                    (_, true) => Scope::Chunks,
+                    _ => Scope::All,
+                };
+                store.search(&query, limit, scope)?
+            };
+            print_hits(&hits, json)
+        }
+        Cmd::Related {
+            reference,
+            limit,
+            embed_model,
             json,
             db,
         } => {
             let store = open_existing(&db)?;
-            let scope = match (equations, chunks) {
-                (true, _) => Scope::Equations,
-                (_, true) => Scope::Chunks,
-                _ => Scope::All,
+            let id = match parse_ref(&reference).map_err(anyhow::Error::msg)? {
+                Ref::Chunk(id) => id,
+                Ref::Equation(_) => {
+                    bail!("only chunks have embeddings; give a chunk reference such as c12")
+                }
             };
-            let hits = store.search(&query, limit, scope)?;
-            if json {
-                let v: Vec<_> = hits.iter().map(hit_to_json).collect();
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else {
-                print!("{}", render_hits(&hits));
+            let hits = match store.related(id, &embed_model, limit) {
+                Ok(h) => h,
+                Err(razorkb_core::store::StoreError::NoEmbedding { .. }) => {
+                    if store.chunk(id)?.is_none() {
+                        bail!("{reference} not found");
+                    }
+                    bail!(
+                        "no embedding of model {embed_model:?} for {reference}; \
+                         run `razorkb embed --embed-url <server> --embed-model {embed_model}` first"
+                    )
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if !json {
+                println!("related to {reference}:");
             }
-            Ok(())
+            print_hits(&hits, json)
         }
         Cmd::Show { reference, db } => {
             let store = open_existing(&db)?;
@@ -239,11 +409,19 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Stats { db } => {
-            let s = open_existing(&db)?.stats()?;
+            let store = open_existing(&db)?;
+            let s = store.stats()?;
             println!(
                 "documents: {}\nchunks: {}\nequations: {}",
                 s.documents, s.chunks, s.equations
             );
+            let emb = store.embedding_stats()?;
+            if emb.is_empty() {
+                println!("embeddings: none");
+            } else {
+                let parts: Vec<String> = emb.iter().map(|(m, n)| format!("{m}={n}")).collect();
+                println!("embeddings: {}", parts.join(", "));
+            }
             Ok(())
         }
     }

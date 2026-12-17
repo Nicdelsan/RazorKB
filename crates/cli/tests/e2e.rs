@@ -1,5 +1,6 @@
 //! End-to-end: run the real `razorkb` binary against a temporary corpus.
 
+use razorkb_core::mock::{MockConfig, MockLlama};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -206,4 +207,296 @@ fn ingesting_a_missing_folder_is_a_clear_error() {
     let o = bin().args(["ingest", "/no/such/folder"]).output().unwrap();
     assert!(!o.status.success());
     assert!(text(&o).1.contains("/no/such/folder"));
+}
+
+// ---- embeddings, related passages, deep search (against the in-process mock llama-server) ----
+
+fn ingest_with(corpus: &Path, parsed: &Path, extra: &[&str]) -> Output {
+    bin()
+        .args([
+            "ingest",
+            corpus.to_str().unwrap(),
+            "--parsed-dir",
+            parsed.to_str().unwrap(),
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn first_ref(corpus: &Path, query: &str, scope: &str) -> String {
+    search_json(corpus, &[query, scope])[0]["ref"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn ingest_with_an_embed_url_embeds_chunks_and_stats_shows_them() {
+    let (corpus, parsed) = setup();
+    let mock = MockLlama::start(MockConfig::default());
+    let o = ingest_with(
+        corpus.path(),
+        parsed.path(),
+        &["--embed-url", &mock.base_url(), "--embed-model", "m1"],
+    );
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(
+        out.contains("embedded 3 chunks") && out.contains("m1"),
+        "{out}"
+    );
+    let (stats, _) = text(
+        &bin()
+            .args(["stats", "--db", &db(corpus.path())])
+            .output()
+            .unwrap(),
+    );
+    assert!(stats.contains("embeddings: m1=3"), "{stats}");
+    let requests = mock.embed_requests();
+    let (again, _) = text(&ingest_with(
+        corpus.path(),
+        parsed.path(),
+        &["--embed-url", &mock.base_url(), "--embed-model", "m1"],
+    ));
+    assert!(again.contains("embedded 0 chunks"), "{again}");
+    assert_eq!(
+        mock.embed_requests(),
+        requests,
+        "a re-run makes no embedding requests"
+    );
+}
+
+#[test]
+fn embed_command_backfills_a_database_built_without_embeddings() {
+    let (corpus, parsed) = setup();
+    ingest(corpus.path(), parsed.path());
+    let (stats, _) = text(
+        &bin()
+            .args(["stats", "--db", &db(corpus.path())])
+            .output()
+            .unwrap(),
+    );
+    assert!(stats.contains("embeddings: none"), "{stats}");
+    let mock = MockLlama::start(MockConfig::default());
+    let o = bin()
+        .args([
+            "embed",
+            "--embed-url",
+            &mock.base_url(),
+            "--embed-model",
+            "m1",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(out.contains("embedded 3 chunks"), "{out}");
+    let missing = bin()
+        .args(["embed", "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        text(&missing).1.contains("--embed-url"),
+        "{:?}",
+        text(&missing)
+    );
+}
+
+#[test]
+fn related_lists_similar_chunks_with_citations_and_needs_no_server() {
+    let (corpus, parsed) = setup();
+    {
+        let mock = MockLlama::start(MockConfig::default());
+        ingest_with(
+            corpus.path(),
+            parsed.path(),
+            &["--embed-url", &mock.base_url(), "--embed-model", "m1"],
+        );
+    } // the model server is gone from here on
+    let r = first_ref(corpus.path(), "transport equation", "--chunks");
+    let o = bin()
+        .args([
+            "related",
+            &r,
+            "--embed-model",
+            "m1",
+            "-k",
+            "2",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(out.contains("related to") && out.contains("1. [c"), "{out}");
+    assert!(
+        !out.contains(&format!("[{r}]")),
+        "the chunk is not related to itself: {out}"
+    );
+    let j = bin()
+        .args([
+            "related",
+            &r,
+            "--embed-model",
+            "m1",
+            "--json",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    let v: Vec<serde_json::Value> = serde_json::from_slice(&j.stdout).unwrap();
+    assert!(!v.is_empty() && v[0]["kind"] == "chunk" && v[0]["doc_path"].is_string());
+}
+
+#[test]
+fn related_explains_what_is_wrong() {
+    let (corpus, parsed) = setup();
+    ingest(corpus.path(), parsed.path());
+    let c = first_ref(corpus.path(), "nucleation", "--chunks");
+    let no_vectors = bin()
+        .args([
+            "related",
+            &c,
+            "--embed-model",
+            "m1",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_vectors.status.success());
+    assert!(
+        text(&no_vectors).1.contains("razorkb embed"),
+        "{:?}",
+        text(&no_vectors)
+    );
+    let eq = first_ref(corpus.path(), "alpha_L", "--equations");
+    let on_equation = bin()
+        .args(["related", &eq, "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(!on_equation.status.success());
+    assert!(
+        text(&on_equation).1.contains("chunk"),
+        "{:?}",
+        text(&on_equation)
+    );
+}
+
+#[test]
+fn deep_search_uses_embeddings_and_the_reranker() {
+    let (corpus, parsed) = setup();
+    let mock = MockLlama::start(MockConfig::default());
+    ingest_with(
+        corpus.path(),
+        parsed.path(),
+        &["--embed-url", &mock.base_url(), "--embed-model", "m1"],
+    );
+    let url = mock.base_url();
+    let o = bin()
+        .args([
+            "search",
+            "bubble nucleation superheat",
+            "--deep",
+            "--embed-url",
+            &url,
+            "--embed-model",
+            "m1",
+        ])
+        .args([
+            "--rerank-url",
+            &url,
+            "-k",
+            "3",
+            "--json",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{:?}", text(&o));
+    let hits: Vec<serde_json::Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(hits[0]["doc_path"], "notes.md");
+    assert!(
+        hits.iter().all(|h| h["kind"] == "chunk"),
+        "deep search returns text chunks"
+    );
+    assert_eq!(mock.rerank_requests(), 1);
+    // embedding only: hybrid ranking, no reranker call
+    let h = bin()
+        .args([
+            "search",
+            "bubble nucleation superheat",
+            "--deep",
+            "--embed-url",
+            &url,
+            "--embed-model",
+            "m1",
+        ])
+        .args(["--json", "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(h.status.success());
+    assert_eq!(
+        mock.rerank_requests(),
+        1,
+        "no rerank url, no rerank request"
+    );
+}
+
+#[test]
+fn deep_search_without_urls_is_a_clear_error() {
+    let (corpus, parsed) = setup();
+    ingest(corpus.path(), parsed.path());
+    let o = bin()
+        .args(["search", "x", "--deep", "--db", &db(corpus.path())])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(text(&o).1.contains("--embed-url"), "{:?}", text(&o));
+    let eq = bin()
+        .args([
+            "search",
+            "x",
+            "--deep",
+            "--equations",
+            "--embed-url",
+            "http://127.0.0.1:9",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!eq.status.success());
+    assert!(text(&eq).1.contains("chunks"), "{:?}", text(&eq));
+}
+
+#[test]
+fn deep_search_falls_back_to_keyword_search_when_the_server_is_down() {
+    let (corpus, parsed) = setup();
+    ingest(corpus.path(), parsed.path());
+    let o = bin()
+        .args([
+            "search",
+            "nucleation",
+            "--deep",
+            "--embed-url",
+            "http://127.0.0.1:9",
+            "--json",
+            "--db",
+            &db(corpus.path()),
+        ])
+        .output()
+        .unwrap();
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(err.contains("falling back to keyword search"), "{err}");
+    let hits: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(hits[0]["doc_path"], "notes.md");
 }
