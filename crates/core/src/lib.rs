@@ -1,4 +1,5 @@
 pub mod chunk;
+pub mod deep;
 pub mod embed;
 pub mod fusion;
 mod http;

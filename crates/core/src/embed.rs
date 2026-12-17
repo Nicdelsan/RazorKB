@@ -56,8 +56,22 @@ impl HttpEmbedder {
 
     /// EmbeddingGemma-2 with its documented retrieval prompts.
     pub fn embedding_gemma2(base_url: &str) -> Self {
-        Self::new(base_url, "embeddinggemma-2")
-            .with_prompts("task: search result | query: ", "title: none | text: ")
+        Self::preset(base_url, "embeddinggemma-2")
+    }
+
+    /// A known model by name, with its documented prompts. Unknown names get no prefixes
+    /// (set them with `with_prompts`). Known: embeddinggemma-2, nomic-v1.5, qwen3-embedding-*.
+    pub fn preset(base_url: &str, name: &str) -> Self {
+        let (query, doc) = match name {
+            "embeddinggemma-2" => ("task: search result | query: ", "title: none | text: "),
+            "nomic-v1.5" => ("search_query: ", "search_document: "),
+            n if n.starts_with("qwen3-embedding") => (
+                "Instruct: Given a question about scientific papers, retrieve the passage that answers it\nQuery: ",
+                "",
+            ),
+            _ => ("", ""),
+        };
+        Self::new(base_url, name).with_prompts(query, doc)
     }
 
     /// How many documents had to be shortened to fit the model's context window.
@@ -322,6 +336,37 @@ mod tests {
         let e = HttpEmbedder::new("http://127.0.0.1:9", "m");
         let err = e.embed_query("hello").unwrap_err().to_string();
         assert!(err.contains("127.0.0.1:9"), "{err}");
+    }
+
+    #[test]
+    fn presets_apply_each_models_documented_prompts() {
+        let mock = MockLlama::start(MockConfig::default());
+        let cases = [
+            (
+                "embeddinggemma-2",
+                "title: none | text: d",
+                "task: search result | query: q",
+            ),
+            ("nomic-v1.5", "search_document: d", "search_query: q"),
+            (
+                "qwen3-embedding-8b",
+                "d",
+                "Instruct: Given a question about scientific papers, retrieve the passage that answers it\nQuery: q",
+            ),
+            ("some-unknown-model", "d", "q"),
+        ];
+        for (name, doc, query) in cases {
+            let e = HttpEmbedder::preset(&mock.base_url(), name);
+            assert_eq!(e.model_id(), name);
+            let before = mock.received_inputs().len();
+            e.embed_documents(&[s("d")]).unwrap();
+            e.embed_query("q").unwrap();
+            assert_eq!(
+                mock.received_inputs()[before..],
+                [doc.to_string(), query.to_string()],
+                "preset {name}"
+            );
+        }
     }
 
     #[test]
