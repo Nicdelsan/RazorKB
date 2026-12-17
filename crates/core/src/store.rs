@@ -525,14 +525,14 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(d) = existing {
-            if d as usize != dim {
-                return Err(VectorError::Dim {
-                    expected: d as usize,
-                    got: dim,
-                }
-                .into());
+        if let Some(d) = existing
+            && d as usize != dim
+        {
+            return Err(VectorError::Dim {
+                expected: d as usize,
+                got: dim,
             }
+            .into());
         }
         let tx = self.conn.transaction()?;
         for (id, v) in items {
