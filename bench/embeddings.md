@@ -31,8 +31,21 @@ the others truncated none. Query/document prefixes follow each model's conventio
    paper's) but breaks others BM25 already had right.
 3. **Embedding is cheap** (6-24 ms/chunk): a day's ~15 papers is under 20 s, negligible next to OCR.
 4. Small-context models lose text on LaTeX-heavy chunks; prefer >= 2k context.
-5. nomic-embed-text-v1.5 is the best size/speed/quality trade-off here (4x smaller and 2.5x faster than bge-m3,
-   within one query of it).
+5. Among the small models, nomic-embed-text-v1.5 is the best size/speed/quality trade-off (4x smaller and 2.5x
+   faster than bge-m3, within one query of it). Among all models tested, Qwen3-Embedding-8B is the most accurate.
+
+## Qwen3-Embedding by size (same index, queries and prompt)
+| Model (Q8_0) | Dim | Embed 225 chunks | Query | Dense R@1 / R@3 / R@10 / MRR | Hybrid BM25x3 R@1 / R@3 / R@5 / MRR |
+|---|---|---|---|---|---|
+| 0.6B | 1024 | 5.4 s (24 ms/chunk) | 12 ms | 0.62 / 0.62 / 0.86 / 0.67 | 0.67 / 0.86 / 0.90 / 0.77 |
+| 4B | 2560 | 30 s (134 ms/chunk) | 54 ms | 0.57 / 0.76 / 0.86 / 0.70 | 0.76 / 0.86 / 0.95 / 0.83 |
+| **8B** | 4096 | 55 s (245 ms/chunk) | 86 ms | **0.67 / 0.81 / 0.95 / 0.75** | **0.81 / 0.90 / 0.95 / 0.87** |
+| BM25 alone (reference) | | | | | 0.76 / 0.86 / 0.90 / 0.84 |
+
+Quality rises with size: dense MRR 0.67 -> 0.70 -> 0.75, and only the 8B hybrid beats BM25 at rank 1 (+1 query:
+16 -> 17 of 21) and rank 3. Cost: ~10x slower than 0.6B; a day's ~700 chunks would take ~3 min with the 8B
+(vs ~12 s for nomic), ~12% on top of OCR time; ~8 GB of memory while embedding. The gains are still within
+noise at n=21 and the fusion weight was explored on the same queries.
 
 ## Caveats
 21 queries, one corpus of 5 papers, queries written by the assistant and unedited by the reviewer (they reuse

@@ -33,6 +33,10 @@ MODELS = {
                        q="Instruct: Given a question about scientific papers, retrieve the passage that answers it\nQuery: ",
                        d=""),
     "bge-m3": dict(file="bge-m3-Q8_0.gguf", q="", d=""),
+    "qwen3-4b": dict(file="Qwen3-Embedding-4B-Q8_0.gguf",
+                     q="Instruct: Given a question about scientific papers, retrieve the passage that answers it\nQuery: ", d=""),
+    "qwen3-8b": dict(file="Qwen3-Embedding-8B-Q8_0.gguf",
+                     q="Instruct: Given a question about scientific papers, retrieve the passage that answers it\nQuery: ", d=""),
 }
 
 
