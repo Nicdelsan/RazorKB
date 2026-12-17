@@ -44,6 +44,20 @@ razorkb search "why does the sensor still read right with gas pockets present" -
   (`--embed-model nomic-v1.5`, `qwen3-embedding-8b`, ...). See `bench/embeddings.md` for the comparison.
 - Model files go in `.tools/models/embed/` (GGUF; sizes and sources in `bench/embeddings.md`).
 
+### Figures
+
+Every figure is linked to its caption and to the sentences that cite it ("Fig. 3a shows ..."), with page and
+bounding box. This is text-only, so it is instant and needs no model; what a figure *means* is whatever the
+authors wrote about it.
+
+```sh
+razorkb search "radial void fraction profile" --figures   # matches caption and discussion
+razorkb show f3                                           # caption, panels cited, every passage that discusses it
+```
+
+MCP: `search` with `scope: "figures"`, and `get` with a `f<N>` reference.
+Local vision models (reading the plot itself) come later and stay opt-in; cloud is never used unless you say so per figure.
+
 ### For AI agents (MCP)
 
 ```bash
@@ -84,7 +98,7 @@ hard for keyword search, so treat the deep-search gain as indicative. Methods an
 ## Develop
 
 ```bash
-cargo test --workspace      # 213 tests; end-to-end tests drive the real binaries against a mock model server
+cargo test --workspace      # 245 tests; end-to-end tests drive the real binaries against a mock model server
 cargo clippy --workspace --all-targets
 ```
 

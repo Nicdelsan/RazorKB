@@ -106,3 +106,10 @@ queries, so the hybrid numbers are optimistic.
 Keep BM25 as the default search. Embeddings are still needed for a different job: **similarity between stored
 passages** (related-passage navigation and graph edges), which needs no query-time model because stored vectors
 are compared with each other. That job has no gold set yet.
+
+## Figures (caption + citation linking), 5 CFD papers
+
+66 figures stored. Per paper: 15 / 12 / 14 / 23 / 2. Numbering is complete and unique in the
+three well-parsed papers; every captioned figure is linked to at least one citing passage (see
+`figure_refs`), panels cited as `Fig. 2.a`, `2(b)`, `Figs. 3 and 4` resolve. Weak spots: the 1970 scan (Mikic) yields one
+figure with an empty caption ("FIG. 2.") because the OCR dropped the text; 3 uncaptioned images (page 1, 1 and 3 of three papers; not inspected) are kept without a number.
