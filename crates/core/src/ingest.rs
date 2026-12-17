@@ -4,6 +4,7 @@
 //! in place, and because its manifest entry is unchanged it is retried on the next run.
 
 use crate::chunk::{ChunkConfig, chunk_blocks};
+use crate::embed::{EmbedError, Embedder};
 use crate::parse::{ParseError, ParsedDoc, from_markdown, from_sdk_json};
 use crate::scan::{ScanError, ScannedFile, SourceKind, plan, scan_folder};
 use crate::store::{DocMeta, Store, StoreError};
@@ -20,6 +21,8 @@ pub enum IngestError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Parse(#[from] ParseError),
+    #[error(transparent)]
+    Embed(#[from] EmbedError),
     #[error("{0}")]
     Parser(String),
     #[error("io error on {path}: {source}")]
@@ -137,12 +140,17 @@ pub struct Report {
     pub removed: usize,
     /// (relative path, reason)
     pub failed: Vec<(PathBuf, String)>,
+    /// Chunks embedded during this run (new, edited, or previously unembedded).
+    pub embedded: usize,
+    /// Why embedding stopped, if it did. Documents are stored and keyword-searchable regardless.
+    pub embed_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Start { to_process: usize },
     Processed { path: PathBuf, ok: bool },
+    Embedding { done: usize, total: usize },
 }
 
 fn process(
@@ -189,6 +197,7 @@ pub fn ingest_folder(
     root: &Path,
     pdf: &dyn PdfParser,
     cfg: &IngestConfig,
+    embedder: Option<&dyn Embedder>,
     progress: &mut dyn FnMut(Event),
 ) -> Result<Report, IngestError> {
     let scanned = scan_folder(root)?;
@@ -236,7 +245,37 @@ pub fn ingest_folder(
             }
         }
     }
+    if let Some(e) = embedder {
+        let mut on_progress = |done, total| progress(Event::Embedding { done, total });
+        match embed_missing(store, e, &mut on_progress) {
+            Ok(n) => report.embedded = n,
+            Err(err) => report.embed_error = Some(err.to_string()),
+        }
+    }
     Ok(report)
+}
+
+/// Embed every chunk that has no vector yet for `embedder.model_id()`; returns how many were embedded.
+/// `progress(done, total)` is called after each batch.
+pub fn embed_missing(
+    store: &mut Store,
+    embedder: &dyn Embedder,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, IngestError> {
+    const BATCH: usize = 32;
+    let model = embedder.model_id().to_string();
+    let todo = store.chunks_missing_embeddings(&model)?;
+    let total = todo.len();
+    let mut done = 0;
+    for batch in todo.chunks(BATCH) {
+        let texts: Vec<String> = batch.iter().map(|i| i.text.clone()).collect();
+        let vectors = embedder.embed_documents(&texts)?;
+        let items: Vec<(i64, Vec<f32>)> = batch.iter().map(|i| i.id).zip(vectors).collect();
+        store.set_chunk_embeddings(&model, &items)?;
+        done += batch.len();
+        progress(done, total);
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -289,7 +328,15 @@ mod tests {
     }
 
     fn run(store: &mut Store, root: &Path, pdf: &dyn PdfParser) -> Report {
-        ingest_folder(store, root, pdf, &IngestConfig::default(), &mut |_| {}).unwrap()
+        ingest_folder(
+            store,
+            root,
+            pdf,
+            &IngestConfig::default(),
+            None,
+            &mut |_| {},
+        )
+        .unwrap()
     }
 
     fn corpus() -> tempfile::TempDir {
@@ -384,7 +431,7 @@ mod tests {
             pipeline_version: PIPELINE_VERSION + 1,
             ..IngestConfig::default()
         };
-        let r = ingest_folder(&mut s, d.path(), &fake, &cfg, &mut |_| {}).unwrap();
+        let r = ingest_folder(&mut s, d.path(), &fake, &cfg, None, &mut |_| {}).unwrap();
         assert_eq!((r.updated, r.unchanged), (2, 0));
     }
 
@@ -446,6 +493,7 @@ mod tests {
             d.path(),
             &Fake::new(),
             &IngestConfig::default(),
+            None,
             &mut |e| events.push(e),
         )
         .unwrap();
@@ -457,6 +505,157 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    // ---- embeddings ----
+
+    use crate::embed::HttpEmbedder;
+    use crate::mock::{MockConfig, MockLlama};
+
+    fn run_embed(store: &mut Store, root: &Path, e: &dyn Embedder) -> Report {
+        ingest_folder(
+            store,
+            root,
+            &Fake::new(),
+            &IngestConfig::default(),
+            Some(e),
+            &mut |_| {},
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ingest_embeds_every_chunk_for_the_model_and_a_rerun_embeds_nothing() {
+        let d = corpus();
+        let mock = MockLlama::start(MockConfig::default());
+        let e = HttpEmbedder::new(&mock.base_url(), "m1");
+        let mut s = Store::open_in_memory().unwrap();
+        let r = run_embed(&mut s, d.path(), &e);
+        let chunks = s.stats().unwrap().chunks as usize;
+        assert!(chunks >= 2);
+        assert_eq!(r.embedded, chunks);
+        assert!(r.embed_error.is_none());
+        assert_eq!(
+            s.embedding_stats().unwrap(),
+            vec![("m1".to_string(), chunks as u64)]
+        );
+        let requests = mock.embed_requests();
+        let r2 = run_embed(&mut s, d.path(), &e);
+        assert_eq!(r2.embedded, 0);
+        assert_eq!(
+            mock.embed_requests(),
+            requests,
+            "nothing new, no embedding requests"
+        );
+    }
+
+    #[test]
+    fn only_the_edited_documents_new_chunks_are_embedded() {
+        let d = corpus();
+        let mock = MockLlama::start(MockConfig::default());
+        let e = HttpEmbedder::new(&mock.base_url(), "m1");
+        let mut s = Store::open_in_memory().unwrap();
+        run_embed(&mut s, d.path(), &e);
+        fs::write(
+            d.path().join("notes.md"),
+            "# My notes\n\nTurbulence closure models.\n",
+        )
+        .unwrap();
+        let r = run_embed(&mut s, d.path(), &e);
+        assert_eq!(
+            (r.updated, r.embedded),
+            (1, 1),
+            "one edited note = one new chunk; the PDF is untouched"
+        );
+    }
+
+    #[test]
+    fn embedding_text_carries_the_section_title() {
+        let d = corpus();
+        let mock = MockLlama::start(MockConfig::default());
+        let e = HttpEmbedder::new(&mock.base_url(), "m1");
+        let mut s = Store::open_in_memory().unwrap();
+        run_embed(&mut s, d.path(), &e);
+        assert!(
+            mock.received_inputs()
+                .iter()
+                .any(|i| i == "My notes\nBubble nucleation needs superheat."),
+            "{:?}",
+            mock.received_inputs()
+        );
+    }
+
+    #[test]
+    fn backfill_embeds_documents_ingested_without_an_embedder() {
+        let d = corpus();
+        let mut s = Store::open_in_memory().unwrap();
+        run(&mut s, d.path(), &Fake::new());
+        assert!(s.embedding_stats().unwrap().is_empty());
+        let mock = MockLlama::start(MockConfig::default());
+        let e = HttpEmbedder::new(&mock.base_url(), "m1");
+        let mut seen = Vec::new();
+        let n = embed_missing(&mut s, &e, &mut |done, total| seen.push((done, total))).unwrap();
+        assert_eq!(n as u64, s.stats().unwrap().chunks);
+        assert_eq!(seen.last().copied(), Some((n, n)), "progress ends at total");
+        assert!(seen.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn a_second_model_adds_vectors_next_to_the_first() {
+        let d = corpus();
+        let mock = MockLlama::start(MockConfig::default());
+        let mut s = Store::open_in_memory().unwrap();
+        run_embed(&mut s, d.path(), &HttpEmbedder::new(&mock.base_url(), "m1"));
+        let r = run_embed(&mut s, d.path(), &HttpEmbedder::new(&mock.base_url(), "m2"));
+        assert_eq!(r.embedded as u64, s.stats().unwrap().chunks);
+        assert_eq!(s.embedding_stats().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_dead_embedding_server_does_not_lose_the_documents() {
+        let d = corpus();
+        let e = HttpEmbedder::new("http://127.0.0.1:9", "m1");
+        let mut s = Store::open_in_memory().unwrap();
+        let r = run_embed(&mut s, d.path(), &e);
+        assert_eq!(r.added, 2, "documents are still ingested");
+        assert_eq!(r.embedded, 0);
+        assert!(
+            r.embed_error.as_deref().unwrap().contains("127.0.0.1:9"),
+            "{:?}",
+            r.embed_error
+        );
+        assert_eq!(
+            s.search("nucleation", 5, Scope::Chunks).unwrap().len(),
+            1,
+            "keyword search works"
+        );
+    }
+
+    #[test]
+    fn embedding_progress_events_are_reported() {
+        let d = corpus();
+        let mock = MockLlama::start(MockConfig::default());
+        let e = HttpEmbedder::new(&mock.base_url(), "m1");
+        let mut s = Store::open_in_memory().unwrap();
+        let mut events = Vec::new();
+        ingest_folder(
+            &mut s,
+            d.path(),
+            &Fake::new(),
+            &IngestConfig::default(),
+            Some(&e),
+            &mut |ev| events.push(ev),
+        )
+        .unwrap();
+        let last = events.iter().rev().find_map(|ev| {
+            if let Event::Embedding { done, total } = ev {
+                Some((*done, *total))
+            } else {
+                None
+            }
+        });
+        let total = s.stats().unwrap().chunks as usize;
+        assert_eq!(last, Some((total, total)));
     }
 
     // ---- parsers ----

@@ -153,8 +153,10 @@ fn ingest(
         &folder,
         parser.as_ref(),
         &IngestConfig::default(),
+        None,
         &mut |e| match e {
             Event::Start { to_process } => total = to_process,
+            Event::Embedding { .. } => {}
             Event::Processed { path, ok } => {
                 done += 1;
                 eprintln!(
