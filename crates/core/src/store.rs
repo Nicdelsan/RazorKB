@@ -5,8 +5,10 @@
 //! Every hit carries a `Citation` (document, page span, section path).
 
 use crate::chunk::Chunked;
+use crate::fusion;
 use crate::scan::{CacheEntry, Manifest, SourceKind};
 use crate::tokenize::{tokenize_latex, tokenize_text};
+use crate::vector::{self, VectorError, VectorIndex};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +18,10 @@ pub enum StoreError {
     Db(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("vector error: {0}")]
+    Vector(#[from] VectorError),
+    #[error("no embedding of model {model:?} for chunk {chunk_id}")]
+    NoEmbedding { chunk_id: i64, model: String },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -96,6 +102,9 @@ CREATE TABLE IF NOT EXISTS equations(
   latex TEXT NOT NULL, page INTEGER NOT NULL, section_path TEXT NOT NULL,
   before_text TEXT NOT NULL, after_text TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS equations_doc ON equations(doc_id);
+CREATE TABLE IF NOT EXISTS chunk_embeddings(
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL, PRIMARY KEY(chunk_id, model));
 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(body, tokenize = "unicode61 tokenchars '_.'");
 CREATE VIRTUAL TABLE IF NOT EXISTS equation_fts USING fts5(latex, context, tokenize = "unicode61 tokenchars '_.'");
 PRAGMA user_version = 1;
@@ -144,6 +153,23 @@ fn remove_rows(tx: &Transaction, path: &Path) -> Result<bool> {
     )?;
     tx.execute("DELETE FROM documents WHERE id = ?1", [id])?;
     Ok(true)
+}
+
+/// Text of a chunk as it is embedded: section path on its own line, then the text.
+pub fn embedding_text(section_path: &[String], text: &str) -> String {
+    if section_path.is_empty() {
+        text.to_string()
+    } else {
+        format!("{}\n{}", section_path.join(" > "), text)
+    }
+}
+
+/// A chunk that still needs an embedding for some model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedItem {
+    pub id: i64,
+    /// Exactly the text to embed (see `embedding_text`).
+    pub text: String,
 }
 
 /// Summary of one stored document.
@@ -445,6 +471,191 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Chunks that have no stored embedding for `model`, in id order.
+    pub fn chunks_missing_embeddings(&self, model: &str) -> Result<Vec<EmbedItem>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.id, c.text, c.section_path FROM chunks c
+             LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id AND e.model = ?1
+             WHERE e.chunk_id IS NULL ORDER BY c.id",
+        )?;
+        let rows = st.query_map([model], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, text, sp) = row?;
+            let section: Vec<String> = serde_json::from_str(&sp)?;
+            out.push(EmbedItem {
+                id,
+                text: embedding_text(&section, &text),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Store (or replace) embeddings. Vectors are normalized; all vectors of one model share a dimension.
+    pub fn set_chunk_embeddings(&mut self, model: &str, items: &[(i64, Vec<f32>)]) -> Result<()> {
+        let Some(first) = items.first() else {
+            return Ok(());
+        };
+        let dim = first.1.len();
+        for (_, v) in items {
+            if v.is_empty() {
+                return Err(VectorError::Empty.into());
+            }
+            if v.len() != dim {
+                return Err(VectorError::Dim {
+                    expected: dim,
+                    got: v.len(),
+                }
+                .into());
+            }
+        }
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT dim FROM chunk_embeddings WHERE model = ?1 LIMIT 1",
+                [model],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(d) = existing {
+            if d as usize != dim {
+                return Err(VectorError::Dim {
+                    expected: d as usize,
+                    got: dim,
+                }
+                .into());
+            }
+        }
+        let tx = self.conn.transaction()?;
+        for (id, v) in items {
+            let mut v = v.clone();
+            vector::normalize(&mut v);
+            tx.execute(
+                "INSERT OR REPLACE INTO chunk_embeddings(chunk_id, model, dim, vec) VALUES (?1, ?2, ?3, ?4)",
+                params![id, model, dim as i64, vector::encode(&v)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// (model, number of embedded chunks), ordered by model name.
+    pub fn embedding_stats(&self) -> Result<Vec<(String, u64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT model, count(*) FROM chunk_embeddings GROUP BY model ORDER BY model",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn vector_index(&self, model: &str) -> Result<VectorIndex> {
+        let mut st = self.conn.prepare(
+            "SELECT chunk_id, dim, vec FROM chunk_embeddings WHERE model = ?1 ORDER BY chunk_id",
+        )?;
+        let rows = st.query_map([model], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut index: Option<VectorIndex> = None;
+        for row in rows {
+            let (id, dim, blob) = row?;
+            let idx = index.get_or_insert_with(|| VectorIndex::new(dim as usize));
+            idx.push(id, &vector::decode(&blob)?)?;
+        }
+        Ok(index.unwrap_or_else(|| VectorIndex::new(0)))
+    }
+
+    fn hits_from_scored(&self, scored: Vec<(i64, f64)>) -> Result<Vec<Hit>> {
+        let mut hits = Vec::with_capacity(scored.len());
+        for (id, score) in scored {
+            if let Some(entry) = self.chunk(id)? {
+                hits.push(Hit { entry, score });
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Chunks most similar to chunk `chunk_id` (cosine), excluding itself. Needs no model server.
+    pub fn related(&self, chunk_id: i64, model: &str, k: usize) -> Result<Vec<Hit>> {
+        let index = self.vector_index(model)?;
+        let v = index.get(chunk_id).ok_or_else(|| StoreError::NoEmbedding {
+            chunk_id,
+            model: model.to_string(),
+        })?;
+        let scored = index
+            .top_k(v, k + 1)?
+            .into_iter()
+            .filter(|(id, _)| *id != chunk_id)
+            .take(k)
+            .map(|(id, s)| (id, s as f64))
+            .collect();
+        self.hits_from_scored(scored)
+    }
+
+    pub fn search_dense(&self, qvec: &[f32], model: &str, k: usize) -> Result<Vec<Hit>> {
+        let index = self.vector_index(model)?;
+        if index.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scored = index
+            .top_k(qvec, k)?
+            .into_iter()
+            .map(|(id, s)| (id, s as f64))
+            .collect();
+        self.hits_from_scored(scored)
+    }
+
+    /// Chunk search blending BM25 and embedding similarity by weighted reciprocal-rank fusion.
+    /// With no stored embeddings for `model` it degrades to BM25 ranking.
+    pub fn search_hybrid(
+        &self,
+        query: &str,
+        qvec: &[f32],
+        model: &str,
+        limit: usize,
+        bm25_weight: f64,
+    ) -> Result<Vec<Hit>> {
+        const DEPTH: usize = 50;
+        let Some(expr) = match_expr(query) else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let bm25_ids: Vec<i64> = self
+            .ranked(
+                "SELECT rowid, bm25(chunk_fts) FROM chunk_fts WHERE chunk_fts MATCH ?1 ORDER BY bm25(chunk_fts) LIMIT ?2",
+                &expr,
+                DEPTH,
+            )?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let index = self.vector_index(model)?;
+        let dense_ids: Vec<i64> = if index.is_empty() {
+            Vec::new()
+        } else {
+            index
+                .top_k(qvec, DEPTH)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let fused = fusion::rrf(&[&bm25_ids, &dense_ids], &[bm25_weight, 1.0], DEPTH);
+        self.hits_from_scored(fused.into_iter().take(limit).collect())
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -850,6 +1061,216 @@ mod tests {
         assert_eq!(b.kind, "pdf");
         assert_eq!(b.title.as_deref(), Some("Title of b.pdf"));
         assert!(s.document("missing.pdf").unwrap().is_none());
+    }
+
+    // ---- embeddings, related passages, hybrid search ----
+
+    fn three_chunks() -> Store {
+        // three separate documents so each is its own chunk
+        store_with(&[
+            ("a.pdf", vec![txt(1, "cavitation inception in nozzles")]),
+            (
+                "b.pdf",
+                vec![txt(2, "vapor pocket formation near the throat")],
+            ),
+            ("c.pdf", vec![txt(3, "dissolved carbon dioxide solubility")]),
+        ])
+    }
+    fn chunk_ids(s: &Store) -> Vec<i64> {
+        s.chunks_missing_embeddings("none-yet")
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect()
+    }
+
+    #[test]
+    fn embedding_text_puts_the_section_on_its_own_line() {
+        assert_eq!(
+            embedding_text(&["Model".into(), "Setup".into()], "Body."),
+            "Model > Setup\nBody."
+        );
+        assert_eq!(embedding_text(&[], "Body."), "Body.");
+    }
+
+    #[test]
+    fn missing_embeddings_list_shrinks_per_model_independently() {
+        let mut s = three_chunks();
+        let ids = chunk_ids(&s);
+        assert_eq!(ids.len(), 3);
+        let all = s.chunks_missing_embeddings("m1").unwrap();
+        assert_eq!(all[0].text, "cavitation inception in nozzles");
+        s.set_chunk_embeddings("m1", &[(ids[0], vec![1.0, 0.0]), (ids[1], vec![0.0, 1.0])])
+            .unwrap();
+        let left: Vec<_> = s
+            .chunks_missing_embeddings("m1")
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(left, vec![ids[2]]);
+        assert_eq!(
+            s.chunks_missing_embeddings("m2").unwrap().len(),
+            3,
+            "another model is independent"
+        );
+        assert_eq!(s.embedding_stats().unwrap(), vec![("m1".to_string(), 2)]);
+    }
+
+    #[test]
+    fn embeddings_are_replaced_and_dimensions_validated() {
+        let mut s = three_chunks();
+        let ids = chunk_ids(&s);
+        s.set_chunk_embeddings("m", &[(ids[0], vec![1.0, 0.0])])
+            .unwrap();
+        s.set_chunk_embeddings("m", &[(ids[0], vec![0.0, 1.0])])
+            .unwrap();
+        assert_eq!(s.embedding_stats().unwrap(), vec![("m".to_string(), 1)]);
+        assert_eq!(
+            s.vector_index("m").unwrap().get(ids[0]).unwrap(),
+            &[0.0, 1.0]
+        );
+        // mixed dimensions in one call, and a different dimension than already stored for the model
+        assert!(matches!(
+            s.set_chunk_embeddings("m", &[(ids[1], vec![1.0, 0.0]), (ids[2], vec![1.0])]),
+            Err(StoreError::Vector(_))
+        ));
+        assert!(matches!(
+            s.set_chunk_embeddings("m", &[(ids[1], vec![1.0, 0.0, 0.0])]),
+            Err(StoreError::Vector(_))
+        ));
+        assert_eq!(
+            s.embedding_stats().unwrap(),
+            vec![("m".to_string(), 1)],
+            "failed calls store nothing"
+        );
+    }
+
+    #[test]
+    fn embeddings_disappear_with_their_document() {
+        let mut s = three_chunks();
+        let ids = chunk_ids(&s);
+        s.set_chunk_embeddings("m", &[(ids[0], vec![1.0, 0.0])])
+            .unwrap();
+        s.replace_document(
+            &meta("a.pdf", "h2"),
+            &chunked(&[txt(1, "completely new text")]),
+        )
+        .unwrap();
+        assert!(s.embedding_stats().unwrap().is_empty());
+        assert_eq!(s.chunks_missing_embeddings("m").unwrap().len(), 3);
+        s.remove_document(Path::new("b.pdf")).unwrap();
+        assert_eq!(s.chunks_missing_embeddings("m").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn related_returns_similar_chunks_with_citations_and_excludes_itself() {
+        let mut s = three_chunks();
+        let ids = chunk_ids(&s);
+        s.set_chunk_embeddings(
+            "m",
+            &[
+                (ids[0], vec![1.0, 0.0]),
+                (ids[1], vec![0.9, 0.1]),
+                (ids[2], vec![0.0, 1.0]),
+            ],
+        )
+        .unwrap();
+        let rel = s.related(ids[0], "m", 5).unwrap();
+        assert_eq!(rel.len(), 2, "itself excluded");
+        assert_eq!(rel[0].entry.id, ids[1]);
+        assert_eq!(rel[0].entry.citation.doc_path, "b.pdf");
+        assert_eq!(rel[0].entry.kind, HitKind::Chunk);
+        assert!(rel[0].score > rel[1].score && rel[0].score > 0.9);
+        assert_eq!(s.related(ids[0], "m", 1).unwrap().len(), 1);
+        assert!(matches!(
+            s.related(ids[0], "other", 3),
+            Err(StoreError::NoEmbedding { .. })
+        ));
+        assert!(matches!(
+            s.related(9999, "m", 3),
+            Err(StoreError::NoEmbedding { .. })
+        ));
+    }
+
+    #[test]
+    fn dense_search_finds_the_nearest_chunk_without_any_shared_word() {
+        let mut s = three_chunks();
+        let ids = chunk_ids(&s);
+        s.set_chunk_embeddings(
+            "m",
+            &[
+                (ids[0], vec![1.0, 0.0]),
+                (ids[1], vec![0.0, 1.0]),
+                (ids[2], vec![-1.0, 0.0]),
+            ],
+        )
+        .unwrap();
+        let hits = s.search_dense(&[0.1, 1.0], "m", 2).unwrap();
+        assert_eq!(hits[0].entry.id, ids[1]);
+        assert_eq!(hits.len(), 2);
+        assert!(
+            s.search_dense(&[1.0, 0.0, 0.0], "m", 2).is_err(),
+            "wrong dimension"
+        );
+        assert!(
+            s.search_dense(&[1.0, 0.0], "unembedded-model", 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn hybrid_blends_keyword_and_vector_rankings() {
+        let mut s = three_chunks();
+        let ids = chunk_ids(&s);
+        // chunk 0 matches the query words; chunk 1 is the vector neighbour of the query; chunk 2 is neither
+        s.set_chunk_embeddings(
+            "m",
+            &[
+                (ids[0], vec![0.0, 1.0]),
+                (ids[1], vec![1.0, 0.0]),
+                (ids[2], vec![-1.0, 0.0]),
+            ],
+        )
+        .unwrap();
+        let q = [1.0, 0.0];
+        let keyword_heavy = s.search_hybrid("cavitation", &q, "m", 3, 3.0).unwrap();
+        assert_eq!(
+            keyword_heavy[0].entry.id, ids[0],
+            "strong keyword match stays first at weight 3"
+        );
+        assert!(
+            keyword_heavy.iter().any(|h| h.entry.id == ids[1]),
+            "vector neighbour is brought in"
+        );
+        let vector_only = s.search_hybrid("cavitation", &q, "m", 3, 0.0).unwrap();
+        assert_eq!(
+            vector_only[0].entry.id, ids[1],
+            "with no keyword weight the vector neighbour wins"
+        );
+        assert!(keyword_heavy.windows(2).all(|w| w[0].score >= w[1].score));
+        assert_eq!(
+            s.search_hybrid("cavitation", &q, "m", 1, 3.0)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn hybrid_without_embeddings_is_plain_keyword_search() {
+        let s = three_chunks();
+        let hits = s
+            .search_hybrid("cavitation", &[1.0, 0.0], "m", 5, 3.0)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.citation.doc_path, "a.pdf");
+        assert!(
+            s.search_hybrid("", &[1.0, 0.0], "m", 5, 3.0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // ---- persistence ----
