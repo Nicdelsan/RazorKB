@@ -82,6 +82,20 @@ Findings:
 5. Qwen3-Reranker-0.6B has the best top-5 (0.98) and paraphrase R@1 (0.86); bge-reranker is more conservative on
    keyword-friendly queries (0.71 vs 0.57).
 
+## Rust implementation check (the shipped `razorkb` binary on the real index)
+The decision was implemented in Rust (`search --deep`, `embed`, `related`; EmbeddingGemma-2 + Qwen3-Reranker-0.6B,
+BM25 weight 3, 30 candidates) and scored with `bench/scripts/score_retrieval.py --all-queries` on the same 50 queries.
+It reproduces the Python experiment exactly:
+
+| Mode (chunks, 50 queries) | R@1 | R@3 | R@5 | R@10 |
+|---|---|---|---|---|
+| keyword search (BM25) | 0.68 | 0.82 | 0.86 | 0.92 |
+| `--deep` hybrid, no reranker | 0.70 | 0.84 | 0.92 | 0.94 |
+| `--deep` + Qwen3-Reranker-0.6B (MRR 0.85) | 0.76 | 0.94 | 0.98 | 0.98 |
+
+Timings (Apple M5 Pro): embed 225 chunks 3.4 s; deep query 0.98 s (query embedding + hybrid + rerank of 30);
+`related` lookup 4 ms. Default model: EmbeddingGemma-2 (English-only corpus confirmed by the user).
+
 ## Caveats
 21+29 queries, one corpus of 5 papers (225 chunks), all queries written by the assistant and unreviewed by the user (they reuse
 the papers' technical vocabulary, which favours keyword search). Dense retrieval typically gains more on larger
